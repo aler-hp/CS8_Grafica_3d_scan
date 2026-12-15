@@ -10,6 +10,7 @@
 #include <cctype>
 #include <cstdio>
 #include <cstdlib>
+#include <ctime>
 #include <exception>
 #include <iomanip>
 #include <sstream>
@@ -177,12 +178,37 @@ bool safeRelativePath(
     return true;
 }
 
+std::string utcNowText()
+{
+    const std::time_t now = std::time(nullptr);
+    std::tm utc{};
+#ifdef _WIN32
+    gmtime_s(&utc, &now);
+#else
+    gmtime_r(&now, &utc);
+#endif
+    char buffer[32] = {};
+    std::strftime(buffer, sizeof(buffer), "%Y-%m-%dT%H:%M:%SZ", &utc);
+    return std::string(buffer);
+}
+
+bool sameFilesystemPath(const std::string& a, const std::string& b)
+{
+    if (a.empty() || b.empty()) {
+        return false;
+    }
+    const std::filesystem::path left = std::filesystem::path(a).lexically_normal();
+    const std::filesystem::path right = std::filesystem::path(b).lexically_normal();
+    return left.generic_string() == right.generic_string();
+}
+
 } // namespace
 
 Application::Application(std::filesystem::path captureRoot)
     : captureRoot_(std::move(captureRoot))
     , storage_(captureRoot_)
     , calibrationStorage_(captureRoot_ / "calibration")
+    , profileStorage_(captureRoot_ / "calibration" / "profiles")
 {
 }
 
@@ -241,6 +267,19 @@ bool Application::initialize()
         panel_.setCalibrationNotice(
             LogLevel::Error,
             "Calibration storage initialization failed: " + calibrationError);
+    }
+
+    std::string profileError;
+    const bool profileStorageReady = profileStorage_.initialize(profileError);
+    if (profileStorageReady) {
+        refreshCameraProfiles();
+    } else {
+        panel_.log(
+            LogLevel::Error,
+            "Camera profile storage initialization failed: " + profileError);
+        panel_.setCalibrationNotice(
+            LogLevel::Error,
+            "Camera profile storage initialization failed: " + profileError);
     }
 
     glfwSetErrorCallback(&Application::glfwErrorCallback);
@@ -368,6 +407,17 @@ bool Application::initialize()
         panel_.log(
             LogLevel::Error,
             "Calibration storage initialization failed: " + calibrationError);
+    }
+
+    if (profileStorageReady) {
+        std::error_code error;
+        const std::filesystem::path profileRoot = profileStorage_.root();
+        const std::filesystem::path absoluteRoot = std::filesystem::absolute(profileRoot, error);
+        const std::string rootText = error ? profileRoot.generic_string() : absoluteRoot.generic_string();
+        panel_.log(
+            LogLevel::Info,
+            "Camera profile storage ready at " + rootText + " (" +
+                std::to_string(cameraProfiles_.size()) + " profiles).");
     }
 
     panel_.log(
@@ -509,7 +559,10 @@ PanelContext Application::buildPanelContext() const
         : currentPattern;
     const int expectedCorners = expectedPattern.valid() ? expectedPattern.cornerCount() : 0;
 
-    auto makeCalibrationView = [&](const DetectionResult& detection, const Texture2D& texture, const cv::Mat& image) {
+    auto makeCalibrationView = [&](const DetectionResult& detection,
+                                   const Texture2D& texture,
+                                   const cv::Mat& image,
+                                   const std::vector<cv::Point2f>& reprojectedCorners) {
         PanelCameraView view;
         view.hasFrame = calibrationDisplay_.hasImage && !image.empty() && texture.valid();
         view.textureId = texture.id();
@@ -517,7 +570,8 @@ PanelContext Application::buildPanelContext() const
         view.textureHeight = texture.height();
         view.frameWidth = image.cols;
         view.frameHeight = image.rows;
-        view.showDetection = true;
+        view.undistortedPreview = calibrationPreviewUndistorted_;
+        view.showDetection = !calibrationPreviewUndistorted_;
         view.patternDetected = detection.complete();
         view.detectedCorners = static_cast<int>(detection.corners.size());
         view.expectedCorners = expectedCorners;
@@ -527,13 +581,22 @@ PanelContext Application::buildPanelContext() const
         view.patternColumns = displayPattern.valid() ? displayPattern.columns : 0;
         view.patternRows = displayPattern.valid() ? displayPattern.rows : 0;
         view.corners = detection.corners;
+        if (!calibrationPreviewUndistorted_) {
+            view.reprojectedCorners = reprojectedCorners;
+        }
         return view;
     };
 
-    context.calibrationLeft =
-        makeCalibrationView(calibrationDisplay_.detection.left, calibrationLeftTexture_, calibrationDisplay_.leftImage);
-    context.calibrationRight =
-        makeCalibrationView(calibrationDisplay_.detection.right, calibrationRightTexture_, calibrationDisplay_.rightImage);
+    context.calibrationLeft = makeCalibrationView(
+        calibrationDisplay_.detection.left,
+        calibrationLeftTexture_,
+        calibrationDisplay_.leftImage,
+        calibrationDisplay_.leftReprojectedCorners);
+    context.calibrationRight = makeCalibrationView(
+        calibrationDisplay_.detection.right,
+        calibrationRightTexture_,
+        calibrationDisplay_.rightImage,
+        calibrationDisplay_.rightReprojectedCorners);
     context.calibrationPending = hasCurrentPendingDetection();
     context.calibrationExpectedCorners = expectedCorners;
 
@@ -562,6 +625,18 @@ PanelContext Application::buildPanelContext() const
         }
     } else if (!calibrationStorage_.initialized()) {
         saveBlockReason = "Calibration storage is not initialized.";
+    } else if (hasActiveCalibrationSession_) {
+        CalibrationSessionKind expectedKind = CalibrationSessionKind::FullIntrinsic;
+        if (panel_.workflowMode() == CalibrationWorkflowMode::QuickRecalibration) {
+            expectedKind = CalibrationSessionKind::QuickStereoRecalibration;
+        } else if (panel_.workflowMode() == CalibrationWorkflowMode::ValidationOnly) {
+            expectedKind = CalibrationSessionKind::Validation;
+        }
+        if (activeCalibrationSession_.kind != expectedKind) {
+            saveBlockReason =
+                "Active dataset kind does not match the selected workflow mode. "
+                "Open/create a matching dataset or switch workflow mode.";
+        }
     }
 
     context.calibrationCanSave = saveBlockReason.empty();
@@ -573,6 +648,60 @@ PanelContext Application::buildPanelContext() const
         context.activeCalibrationSessionDirectory =
             activeCalibrationSession_.directory.generic_string();
         context.activeCalibrationPattern = activeCalibrationSession_.pattern;
+        context.activeCalibrationSessionKind = activeCalibrationSession_.kind;
+        context.activeCalibrationSessionStatus = activeCalibrationSession_.status;
+        context.activeLeftProfileId = activeCalibrationSession_.leftProfileId;
+        context.activeRightProfileId = activeCalibrationSession_.rightProfileId;
+        context.activeRig = activeCalibrationSession_.rig;
+    }
+
+    context.profileStorageReady = profileStorage_.initialized();
+    const CameraConfigurationSnapshot leftSnapshot = cameraConfigurationSnapshot(true);
+    const CameraConfigurationSnapshot rightSnapshot = cameraConfigurationSnapshot(false);
+    const bool configurationConfirmed = panel_.configurationConfirmed();
+    for (const CameraProfile& profile : cameraProfiles_) {
+        ProfileCompatibility leftCompatibility = checkProfileCompatibility(
+            profile,
+            leftSnapshot.identity,
+            leftSnapshot.width,
+            leftSnapshot.height,
+            configurationConfirmed);
+        ProfileCompatibility rightCompatibility = checkProfileCompatibility(
+            profile,
+            rightSnapshot.identity,
+            rightSnapshot.width,
+            rightSnapshot.height,
+            configurationConfirmed);
+        if (profile.pattern != currentPattern) {
+            const std::string issue =
+                "Profile pattern configuration does not match the current checkerboard pattern.";
+            leftCompatibility.compatible = false;
+            leftCompatibility.issues.push_back(issue);
+            rightCompatibility.compatible = false;
+            rightCompatibility.issues.push_back(issue);
+        }
+        context.leftProfileCompatibility.push_back(
+            ProfileCompatibilityEntry{ profile.id, std::move(leftCompatibility) });
+        context.rightProfileCompatibility.push_back(
+            ProfileCompatibilityEntry{ profile.id, std::move(rightCompatibility) });
+    }
+
+    const CameraProfile* selectedLeft = findProfileById(panel_.selectedLeftProfileId());
+    const CameraProfile* selectedRight = findProfileById(panel_.selectedRightProfileId());
+    context.undistortedPreviewAvailable =
+        selectedLeft != nullptr && selectedRight != nullptr &&
+        selectedLeft->usable() && selectedRight->usable();
+    context.undistortedPreview = calibrationUndistortedPreview_;
+
+    if (hasLastCalibrationResults_) {
+        context.calibrationLeftResult = &lastCalibrationLeft_;
+        context.calibrationRightResult = &lastCalibrationRight_;
+        context.calibrationCoverageLeft = calibrationCoverageLeft_;
+        context.calibrationCoverageRight = calibrationCoverageRight_;
+    }
+    if (hasValidationResults_) {
+        context.validationLeftReport = &validationLeft_;
+        context.validationRightReport = &validationRight_;
     }
     return context;
 }
@@ -610,9 +739,58 @@ void Application::handlePanelActions(const PanelActions& actions)
     if (actions.deleteCalibrationSample) {
         deleteCalibrationSample(actions.calibrationSampleToDelete);
     }
+    if (actions.setSampleExcluded) {
+        setCalibrationSampleExcluded(
+            actions.calibrationSampleToToggleExclusion,
+            actions.calibrationSampleExclude);
+    }
     if (actions.inspectCalibrationSample) {
         inspectCalibrationSample(actions.calibrationSampleToInspect);
     }
+    if (actions.calibrateIntrinsics) {
+        runIntrinsicCalibration();
+    }
+    if (actions.validateProfiles) {
+        runValidation();
+    }
+    if (actions.saveProfileLeft) {
+        saveCalibrationProfile(true);
+    }
+    if (actions.saveProfileRight) {
+        saveCalibrationProfile(false);
+    }
+    if (actions.recordValidationLeft) {
+        recordValidationStatus(true);
+    }
+    if (actions.recordValidationRight) {
+        recordValidationStatus(false);
+    }
+    if (actions.invalidateLeftProfile) {
+        invalidateSelectedProfile(true);
+    }
+    if (actions.invalidateRightProfile) {
+        invalidateSelectedProfile(false);
+    }
+    if (actions.setUndistortedPreview) {
+        if (actions.undistortedPreview) {
+            const CameraProfile* leftProfile = findProfileById(panel_.selectedLeftProfileId());
+            const CameraProfile* rightProfile = findProfileById(panel_.selectedRightProfileId());
+            if (leftProfile == nullptr || rightProfile == nullptr ||
+                !leftProfile->usable() || !rightProfile->usable()) {
+                calibrationUndistortedPreview_ = false;
+                const std::string message =
+                    "Select usable left and right camera profiles before enabling undistorted preview.";
+                setCalibrationNotice(LogLevel::Warning, message);
+                panel_.log(LogLevel::Warning, message);
+            } else {
+                calibrationUndistortedPreview_ = true;
+            }
+        } else {
+            calibrationUndistortedPreview_ = false;
+        }
+        refreshCalibrationPreviewTextures();
+    }
+    syncCalibrationPreviewForProfileChanges();
 }
 
 void Application::startCapture()
@@ -669,9 +847,13 @@ void Application::startCapture()
         calibrationCapturedAt_ = {};
         calibrationLeftTexture_.release();
         calibrationRightTexture_.release();
+        calibrationPreviewUndistorted_ = false;
+        previewTexturesLeftProfileId_.clear();
+        previewTexturesRightProfileId_.clear();
     }
 
     panel_.log(LogLevel::Success, "Capture started.");
+    writeCaptureSessionMetadata();
 }
 
 void Application::stopCapture()
@@ -690,6 +872,9 @@ void Application::stopCapture()
         calibrationCapturedAt_ = {};
         calibrationLeftTexture_.release();
         calibrationRightTexture_.release();
+        calibrationPreviewUndistorted_ = false;
+        previewTexturesLeftProfileId_.clear();
+        previewTexturesRightProfileId_.clear();
     }
 
     consecutiveFailures_ = 0;
@@ -814,6 +999,7 @@ void Application::saveCurrentPair()
         LogLevel::Success,
         "Stored pair " + CaptureStorage::formatId(result.record.id) +
             " (" + result.record.leftPath + ", " + result.record.rightPath + ").");
+    writeCaptureSessionMetadata();
 }
 
 void Application::handleAcquisitionFailure()
@@ -848,6 +1034,925 @@ void Application::refreshCalibrationSessions()
 void Application::setCalibrationNotice(LogLevel level, const std::string& message)
 {
     panel_.setCalibrationNotice(level, message);
+}
+
+void Application::refreshCameraProfiles()
+{
+    cameraProfiles_ = profileStorage_.listProfiles();
+    panel_.setCameraProfiles(cameraProfiles_);
+}
+
+CameraIdentity Application::cameraIdentityFromDevice(const DeviceInfo* device) const
+{
+    CameraIdentity identity;
+    if (device == nullptr) {
+        return identity;
+    }
+    identity.deviceId = device->deviceId;
+    identity.name = device->name;
+    identity.shortId = device->shortId;
+    identity.deviceIndex = device->index;
+    identity.backend = device->backend;
+    return identity;
+}
+
+CaptureConfiguration Application::currentCaptureConfiguration(bool left) const
+{
+    CaptureConfiguration config;
+    const CameraRequest request = panel_.requestedSettings();
+    config.width = request.width;
+    config.height = request.height;
+    config.fps = request.fps;
+
+    if (capture_.isRunning()) {
+        const CameraStatus& status = left ? capture_.leftStatus() : capture_.rightStatus();
+        if (status.open) {
+            if (status.width > 0) {
+                config.width = status.width;
+            }
+            if (status.height > 0) {
+                config.height = status.height;
+            }
+            if (status.reportedFps > 0.0) {
+                config.fps = status.reportedFps;
+            }
+            config.fourcc = status.fourcc;
+            config.backend = status.backend;
+        }
+    }
+    if (config.backend.empty()) {
+        const DeviceInfo* device = left ? panel_.leftDevice() : panel_.rightDevice();
+        if (device != nullptr) {
+            config.backend = device->backend;
+        }
+    }
+    return config;
+}
+
+Application::CameraConfigurationSnapshot Application::cameraConfigurationSnapshot(bool left) const
+{
+    CameraConfigurationSnapshot snapshot;
+    const DeviceInfo* device = left ? panel_.leftDevice() : panel_.rightDevice();
+    snapshot.identity = cameraIdentityFromDevice(device);
+    if (!snapshot.identity.hasHardwareId() && hasActiveCalibrationSession_) {
+        snapshot.identity = left ? activeCalibrationSession_.leftCamera : activeCalibrationSession_.rightCamera;
+        if (!snapshot.identity.hasHardwareId()) {
+            const std::string& profileId = left
+                ? activeCalibrationSession_.leftProfileId
+                : activeCalibrationSession_.rightProfileId;
+            if (const CameraProfile* profile = findProfileById(profileId)) {
+                snapshot.identity = profile->hardware;
+            }
+        }
+    }
+
+    if (hasActiveCalibrationSession_ && !activeCalibrationSamples_.empty()) {
+        for (const CalibrationSample& sample : activeCalibrationSamples_) {
+            if (!sample.valid) {
+                continue;
+            }
+            snapshot.width = left ? sample.leftWidth : sample.rightWidth;
+            snapshot.height = left ? sample.leftHeight : sample.rightHeight;
+            if (snapshot.width > 0 && snapshot.height > 0) {
+                break;
+            }
+        }
+    }
+    if ((snapshot.width <= 0 || snapshot.height <= 0) &&
+        calibrationSource_ != CalibrationSourceKind::Live &&
+        !calibrationDisplay_.leftImage.empty() && !calibrationDisplay_.rightImage.empty()) {
+        const cv::Mat& image = left ? calibrationDisplay_.leftImage : calibrationDisplay_.rightImage;
+        snapshot.width = image.cols;
+        snapshot.height = image.rows;
+    }
+    if ((snapshot.width <= 0 || snapshot.height <= 0) && capture_.isRunning()) {
+        const CameraStatus& status = left ? capture_.leftStatus() : capture_.rightStatus();
+        if (status.width > 0 && status.height > 0) {
+            snapshot.width = status.width;
+            snapshot.height = status.height;
+        }
+    }
+    if ((snapshot.width <= 0 || snapshot.height <= 0) && hasActiveCalibrationSession_) {
+        const std::string& profileId = left
+            ? activeCalibrationSession_.leftProfileId
+            : activeCalibrationSession_.rightProfileId;
+        if (const CameraProfile* profile = findProfileById(profileId)) {
+            snapshot.width = profile->imageWidth;
+            snapshot.height = profile->imageHeight;
+        }
+    }
+    if (snapshot.width <= 0 || snapshot.height <= 0) {
+        const CameraRequest request = panel_.requestedSettings();
+        snapshot.width = request.width;
+        snapshot.height = request.height;
+    }
+    return snapshot;
+}
+
+const CameraProfile* Application::findProfileById(const std::string& profileId) const
+{
+    if (profileId.empty()) {
+        return nullptr;
+    }
+    const auto found = std::find_if(
+        cameraProfiles_.begin(),
+        cameraProfiles_.end(),
+        [&profileId](const CameraProfile& profile) { return profile.id == profileId; });
+    return found == cameraProfiles_.end() ? nullptr : &(*found);
+}
+
+bool Application::selectedProfilesCompatible(std::string& reason) const
+{
+    const std::string leftId = panel_.selectedLeftProfileId();
+    const std::string rightId = panel_.selectedRightProfileId();
+    if (leftId.empty() || rightId.empty()) {
+        reason = "Select both a left and a right camera profile.";
+        return false;
+    }
+    if (leftId == rightId) {
+        reason = "Left and right camera profiles must be different.";
+        return false;
+    }
+    if (!panel_.configurationConfirmed()) {
+        reason = "Explicit confirmation is required: camera identity, resolution, focus and optical setup are unchanged.";
+        return false;
+    }
+
+    const PatternConfig currentPattern = panel_.patternConfig();
+    for (int side = 0; side < 2; ++side) {
+        const bool left = side == 0;
+        const std::string& profileId = left ? leftId : rightId;
+        const CameraProfile* profile = findProfileById(profileId);
+        if (profile == nullptr) {
+            reason = std::string(left ? "Left" : "Right") + " selected profile was not found.";
+            return false;
+        }
+        if (profile->pattern != currentPattern) {
+            reason = std::string(left ? "Left" : "Right") +
+                " profile pattern configuration does not match the current checkerboard pattern.";
+            return false;
+        }
+        const CameraConfigurationSnapshot snapshot = cameraConfigurationSnapshot(left);
+        const ProfileCompatibility compatibility = checkProfileCompatibility(
+            *profile,
+            snapshot.identity,
+            snapshot.width,
+            snapshot.height,
+            true);
+        if (!compatibility.compatible) {
+            reason = std::string(left ? "Left" : "Right") + " profile is incompatible";
+            if (!compatibility.issues.empty()) {
+                reason += ": " + compatibility.issues.front();
+            } else {
+                reason += " with the current camera configuration.";
+            }
+            return false;
+        }
+    }
+    return true;
+}
+
+void Application::updateSampleCounts(CalibrationSessionInfo& info) const
+{
+    info.sampleCount = activeCalibrationSamples_.size();
+    info.invalidCount = 0;
+    info.excludedCount = 0;
+    for (const CalibrationSample& sample : activeCalibrationSamples_) {
+        if (!sample.valid) {
+            ++info.invalidCount;
+        }
+        if (sample.excluded) {
+            ++info.excludedCount;
+        }
+    }
+}
+
+void Application::resetLatestCalibrationResults()
+{
+    hasLastCalibrationResults_ = false;
+    lastCalibrationLeft_ = IntrinsicCalibrationResult{};
+    lastCalibrationRight_ = IntrinsicCalibrationResult{};
+    lastCalibrationSessionDirectory_.clear();
+    calibrationCoverageLeft_.clear();
+    calibrationCoverageRight_.clear();
+
+    hasValidationResults_ = false;
+    validationLeft_ = ValidationReport{};
+    validationRight_ = ValidationReport{};
+    validationSessionDirectory_.clear();
+
+    calibrationDisplay_.leftReprojectedCorners.clear();
+    calibrationDisplay_.rightReprojectedCorners.clear();
+}
+
+void Application::refreshCalibrationPreviewTextures()
+{
+    if (!calibrationDisplay_.hasImage ||
+        calibrationDisplay_.leftImage.empty() ||
+        calibrationDisplay_.rightImage.empty()) {
+        calibrationPreviewUndistorted_ = false;
+        return;
+    }
+
+    const std::string leftId = panel_.selectedLeftProfileId();
+    const std::string rightId = panel_.selectedRightProfileId();
+    const CameraProfile* leftProfile = findProfileById(leftId);
+    const CameraProfile* rightProfile = findProfileById(rightId);
+
+    cv::Mat leftUpload = calibrationDisplay_.leftImage;
+    cv::Mat rightUpload = calibrationDisplay_.rightImage;
+    bool useUndistorted = calibrationUndistortedPreview_ &&
+        leftProfile != nullptr && rightProfile != nullptr &&
+        leftProfile->usable() && rightProfile->usable();
+
+    if (useUndistorted) {
+        cv::Mat leftUndistorted =
+            IntrinsicCalibration::undistortImage(calibrationDisplay_.leftImage, *leftProfile);
+        cv::Mat rightUndistorted =
+            IntrinsicCalibration::undistortImage(calibrationDisplay_.rightImage, *rightProfile);
+        if (!leftUndistorted.empty() && !rightUndistorted.empty()) {
+            leftUpload = std::move(leftUndistorted);
+            rightUpload = std::move(rightUndistorted);
+        } else {
+            useUndistorted = false;
+        }
+    }
+
+    if (!calibrationLeftTexture_.upload(leftUpload) || !calibrationRightTexture_.upload(rightUpload)) {
+        calibrationLeftTexture_.release();
+        calibrationRightTexture_.release();
+        calibrationPreviewUndistorted_ = false;
+        previewTexturesLeftProfileId_.clear();
+        previewTexturesRightProfileId_.clear();
+        panel_.log(LogLevel::Error, "Failed to upload the calibration preview to OpenGL textures.");
+        return;
+    }
+    calibrationPreviewUndistorted_ = useUndistorted;
+    previewTexturesLeftProfileId_ = leftId;
+    previewTexturesRightProfileId_ = rightId;
+}
+
+void Application::syncCalibrationPreviewForProfileChanges()
+{
+    if (!calibrationUndistortedPreview_) {
+        return;
+    }
+    const CameraProfile* leftProfile = findProfileById(panel_.selectedLeftProfileId());
+    const CameraProfile* rightProfile = findProfileById(panel_.selectedRightProfileId());
+    if (leftProfile == nullptr || rightProfile == nullptr ||
+        !leftProfile->usable() || !rightProfile->usable()) {
+        calibrationUndistortedPreview_ = false;
+        if (calibrationDisplay_.hasImage) {
+            refreshCalibrationPreviewTextures();
+        }
+        return;
+    }
+    if (panel_.selectedLeftProfileId() != previewTexturesLeftProfileId_ ||
+        panel_.selectedRightProfileId() != previewTexturesRightProfileId_) {
+        refreshCalibrationPreviewTextures();
+    }
+}
+
+void Application::updateDisplayReprojectedCorners(std::uint32_t sampleId)
+{
+    calibrationDisplay_.leftReprojectedCorners.clear();
+    calibrationDisplay_.rightReprojectedCorners.clear();
+    if (!hasActiveCalibrationSession_ || sampleId == 0) {
+        return;
+    }
+    const std::string activeDirectory = activeCalibrationSession_.directory.generic_string();
+
+    if (hasLastCalibrationResults_ && lastCalibrationSessionDirectory_ == activeDirectory) {
+        auto applyCalibrationOverlay = [sampleId](
+                                           const IntrinsicCalibrationResult& result,
+                                           std::vector<cv::Point2f>& output) {
+            const auto found = std::find_if(
+                result.perViewErrors.begin(),
+                result.perViewErrors.end(),
+                [sampleId](const ImageReprojectionError& view) { return view.sampleId == sampleId; });
+            if (found != result.perViewErrors.end()) {
+                output = found->reprojectedCorners;
+            }
+        };
+        applyCalibrationOverlay(lastCalibrationLeft_, calibrationDisplay_.leftReprojectedCorners);
+        applyCalibrationOverlay(lastCalibrationRight_, calibrationDisplay_.rightReprojectedCorners);
+    } else if (hasValidationResults_ && !validationSessionDirectory_.empty() &&
+        validationSessionDirectory_ == activeDirectory) {
+        auto applyValidationOverlay = [sampleId](
+                                          const ValidationReport& report,
+                                          std::vector<cv::Point2f>& output) {
+            const auto found = std::find_if(
+                report.views.begin(),
+                report.views.end(),
+                [sampleId](const ValidationViewError& view) { return view.sampleId == sampleId; });
+            if (found != report.views.end()) {
+                output = found->reprojectedCorners;
+            }
+        };
+        applyValidationOverlay(validationLeft_, calibrationDisplay_.leftReprojectedCorners);
+        applyValidationOverlay(validationRight_, calibrationDisplay_.rightReprojectedCorners);
+    }
+}
+
+void Application::writeCaptureSessionMetadata()
+{
+    if (!storageReady_ || !storage_.initialized()) {
+        return;
+    }
+    CaptureSessionMetadata metadata;
+    metadata.leftProfileId = panel_.selectedLeftProfileId();
+    metadata.rightProfileId = panel_.selectedRightProfileId();
+    metadata.leftCamera = cameraIdentityFromDevice(panel_.leftDevice());
+    metadata.rightCamera = cameraIdentityFromDevice(panel_.rightDevice());
+    if (!metadata.leftCamera.hasHardwareId()) {
+        if (const CameraProfile* profile = findProfileById(metadata.leftProfileId)) {
+            metadata.leftCamera = profile->hardware;
+        }
+    }
+    if (!metadata.rightCamera.hasHardwareId()) {
+        if (const CameraProfile* profile = findProfileById(metadata.rightProfileId)) {
+            metadata.rightCamera = profile->hardware;
+        }
+    }
+    metadata.leftCapture = currentCaptureConfiguration(true);
+    metadata.rightCapture = currentCaptureConfiguration(false);
+    metadata.pattern = panel_.patternConfig();
+    metadata.rig = panel_.rigConfiguration();
+    metadata.stereoCalibrationStatus = "not_calibrated";
+
+    std::string error;
+    if (!storage_.writeSessionMetadata(metadata, error)) {
+        panel_.log(LogLevel::Warning, "Could not write acquisition session metadata: " + error);
+    }
+}
+
+bool Application::createWorkflowSession(CalibrationSessionInfo& created, std::string& error)
+{
+    const PatternConfig pattern = panel_.patternConfig();
+    if (!pattern.valid()) {
+        error = "Invalid calibration pattern configuration.";
+        return false;
+    }
+
+    CalibrationSessionOptions options;
+    switch (panel_.workflowMode()) {
+    case CalibrationWorkflowMode::QuickRecalibration:
+        options.kind = CalibrationSessionKind::QuickStereoRecalibration;
+        break;
+    case CalibrationWorkflowMode::ValidationOnly:
+        options.kind = CalibrationSessionKind::Validation;
+        break;
+    case CalibrationWorkflowMode::FullCalibration:
+    default:
+        options.kind = CalibrationSessionKind::FullIntrinsic;
+        break;
+    }
+
+    if (options.kind != CalibrationSessionKind::FullIntrinsic) {
+        if (!selectedProfilesCompatible(error)) {
+            return false;
+        }
+        options.leftProfileId = panel_.selectedLeftProfileId();
+        options.rightProfileId = panel_.selectedRightProfileId();
+    }
+
+    options.leftCamera = cameraIdentityFromDevice(panel_.leftDevice());
+    options.rightCamera = cameraIdentityFromDevice(panel_.rightDevice());
+    options.leftCapture = currentCaptureConfiguration(true);
+    options.rightCapture = currentCaptureConfiguration(false);
+
+    auto applyProfileDefaults = [&](bool left, const std::string& profileId) {
+        const CameraProfile* profile = findProfileById(profileId);
+        if (profile == nullptr) {
+            return;
+        }
+        CameraIdentity& identity = left ? options.leftCamera : options.rightCamera;
+        if (!identity.hasHardwareId()) {
+            identity = profile->hardware;
+        }
+        if (!capture_.isRunning()) {
+            CaptureConfiguration capture = profile->capture;
+            if (capture.width <= 0 || capture.height <= 0) {
+                capture.width = profile->imageWidth;
+                capture.height = profile->imageHeight;
+            }
+            if (capture.backend.empty()) {
+                capture.backend = profile->hardware.backend;
+            }
+            if (left) {
+                options.leftCapture = capture;
+            } else {
+                options.rightCapture = capture;
+            }
+        }
+    };
+    applyProfileDefaults(true, options.leftProfileId);
+    applyProfileDefaults(false, options.rightProfileId);
+    options.rig = panel_.rigConfiguration();
+
+    if (!calibrationStorage_.createSession(pattern, options, created, error)) {
+        return false;
+    }
+
+    if (calibrationSource_ == CalibrationSourceKind::SessionSample) {
+        calibrationSource_ = CalibrationSourceKind::Live;
+        ++calibrationGeneration_;
+        calibrationCapturedAt_ = {};
+        inspectedCalibrationSampleId_ = 0;
+        offlineDetectionNeeded_ = false;
+        calibrationDisplay_.hasImage = false;
+        calibrationDisplay_.leftImage.release();
+        calibrationDisplay_.rightImage.release();
+        calibrationDisplay_.detection = StereoDetection{};
+        calibrationDisplay_.leftReprojectedCorners.clear();
+        calibrationDisplay_.rightReprojectedCorners.clear();
+        calibrationPreviewUndistorted_ = false;
+        previewTexturesLeftProfileId_.clear();
+        previewTexturesRightProfileId_.clear();
+        calibrationLeftTexture_.release();
+        calibrationRightTexture_.release();
+    }
+
+    hasActiveCalibrationSession_ = true;
+    activeCalibrationSession_ = created;
+    activeCalibrationSamples_.clear();
+    panel_.setCalibrationSamples(activeCalibrationSamples_);
+    resetLatestCalibrationResults();
+    refreshCalibrationSessions();
+    return true;
+}
+
+void Application::runIntrinsicCalibration()
+{
+    if (!hasActiveCalibrationSession_) {
+        setCalibrationNotice(LogLevel::Warning, "Open or create a Full Calibration dataset first.");
+        return;
+    }
+    if (activeCalibrationSession_.kind != CalibrationSessionKind::FullIntrinsic) {
+        const std::string message =
+            "Quick Recalibration and Validation datasets preserve selected intrinsic profiles. "
+            "Intrinsic solving requires a Full Calibration dataset.";
+        setCalibrationNotice(LogLevel::Error, message);
+        panel_.log(LogLevel::Warning, message);
+        return;
+    }
+    if (activeCalibrationSamples_.empty()) {
+        setCalibrationNotice(LogLevel::Warning, "The active dataset has no samples to calibrate.");
+        return;
+    }
+
+    lastCalibrationLeft_ = IntrinsicCalibration::calibrateIntrinsics(
+        activeCalibrationSamples_, true, activeCalibrationSession_.pattern);
+    lastCalibrationRight_ = IntrinsicCalibration::calibrateIntrinsics(
+        activeCalibrationSamples_, false, activeCalibrationSession_.pattern);
+    hasLastCalibrationResults_ = true;
+    lastCalibrationSessionDirectory_ = activeCalibrationSession_.directory.generic_string();
+
+    calibrationCoverageLeft_.clear();
+    calibrationCoverageRight_.clear();
+    auto fillCoverage = [&](bool left,
+                            const IntrinsicCalibrationResult& result,
+                            std::vector<cv::Point2f>& output) {
+        output.clear();
+        if (!result.success || result.imageWidth <= 0 || result.imageHeight <= 0) {
+            return;
+        }
+        for (const CalibrationSample& sample : activeCalibrationSamples_) {
+            if (!sample.valid || sample.excluded) {
+                continue;
+            }
+            const std::vector<cv::Point2f>& corners = left ? sample.leftCorners : sample.rightCorners;
+            for (const cv::Point2f& corner : corners) {
+                output.emplace_back(
+                    corner.x / static_cast<float>(result.imageWidth),
+                    corner.y / static_cast<float>(result.imageHeight));
+            }
+        }
+    };
+    fillCoverage(true, lastCalibrationLeft_, calibrationCoverageLeft_);
+    fillCoverage(false, lastCalibrationRight_, calibrationCoverageRight_);
+
+    hasValidationResults_ = false;
+    validationLeft_ = ValidationReport{};
+    validationRight_ = ValidationReport{};
+    validationSessionDirectory_.clear();
+    updateDisplayReprojectedCorners(
+        calibrationSource_ == CalibrationSourceKind::SessionSample ? inspectedCalibrationSampleId_ : 0);
+
+    const bool leftOk = lastCalibrationLeft_.success;
+    const bool rightOk = lastCalibrationRight_.success;
+    if (leftOk && rightOk) {
+        CalibrationSessionInfo updated = activeCalibrationSession_;
+        updated.status = CalibrationSessionStatus::IntrinsicsCalibrated;
+        updateSampleCounts(updated);
+        std::string updateError;
+        if (!calibrationStorage_.updateSessionInfo(updated, updateError)) {
+            panel_.log(
+                LogLevel::Warning,
+                "Intrinsic calibration completed but session status could not be updated: " + updateError);
+        } else {
+            activeCalibrationSession_ = updated;
+            refreshCalibrationSessions();
+        }
+
+        std::ostringstream message;
+        message << std::fixed << std::setprecision(4)
+                << "Intrinsic calibration completed. Left RMS " << lastCalibrationLeft_.rms
+                << " px, right RMS " << lastCalibrationRight_.rms
+                << " px. Review Results; profiles are not saved automatically.";
+        panel_.log(LogLevel::Success, message.str());
+        setCalibrationNotice(LogLevel::Success, message.str());
+    } else {
+        std::ostringstream message;
+        message << "Intrinsic calibration failed.";
+        if (!leftOk) {
+            message << " Left: " << lastCalibrationLeft_.error;
+        }
+        if (!rightOk) {
+            message << " Right: " << lastCalibrationRight_.error;
+        }
+        panel_.log(LogLevel::Error, message.str());
+        setCalibrationNotice(LogLevel::Error, message.str());
+    }
+}
+
+void Application::runValidation()
+{
+    std::string compatibilityReason;
+    if (!selectedProfilesCompatible(compatibilityReason)) {
+        setCalibrationNotice(LogLevel::Error, compatibilityReason);
+        panel_.log(LogLevel::Warning, compatibilityReason);
+        return;
+    }
+    const CameraProfile* leftProfile = findProfileById(panel_.selectedLeftProfileId());
+    const CameraProfile* rightProfile = findProfileById(panel_.selectedRightProfileId());
+    if (leftProfile == nullptr || rightProfile == nullptr) {
+        setCalibrationNotice(LogLevel::Error, "Selected camera profiles were not found.");
+        return;
+    }
+
+    std::vector<CalibrationSample> validationSamples;
+    std::string sourceLabel;
+    std::string sessionDirectory;
+    bool usingSession = false;
+
+    if (hasActiveCalibrationSession_ &&
+        activeCalibrationSession_.kind == CalibrationSessionKind::Validation) {
+        usingSession = true;
+        validationSamples = activeCalibrationSamples_;
+        sourceLabel = "Validation dataset " + activeCalibrationSession_.name;
+        sessionDirectory = activeCalibrationSession_.directory.generic_string();
+        if (activeCalibrationSamples_.empty()) {
+            setCalibrationNotice(
+                LogLevel::Warning,
+                "The active Validation dataset has no samples. Acquire or load independent pairs first.");
+            return;
+        }
+        if (leftProfile->pattern != activeCalibrationSession_.pattern ||
+            rightProfile->pattern != activeCalibrationSession_.pattern) {
+            const std::string message =
+                "Selected profile pattern configuration does not match the active Validation dataset.";
+            setCalibrationNotice(LogLevel::Error, message);
+            panel_.log(LogLevel::Warning, message);
+            return;
+        }
+        if (sameFilesystemPath(leftProfile->sourceSessionDirectory, sessionDirectory) ||
+            sameFilesystemPath(rightProfile->sourceSessionDirectory, sessionDirectory)) {
+            const std::string message =
+                "Validation samples must be independent from the profile's calibration source dataset. "
+                "Create a separate Validation dataset.";
+            setCalibrationNotice(LogLevel::Error, message);
+            panel_.log(LogLevel::Warning, message);
+            return;
+        }
+    } else if (calibrationSource_ != CalibrationSourceKind::SessionSample &&
+        calibrationDisplay_.hasImage &&
+        calibrationDisplay_.detection.left.complete() &&
+        calibrationDisplay_.detection.right.complete()) {
+        CalibrationSample sample;
+        sample.id = 0;
+        sample.capturedAtUtc = utcNowText();
+        sample.leftWidth = calibrationDisplay_.leftImage.cols;
+        sample.leftHeight = calibrationDisplay_.leftImage.rows;
+        sample.rightWidth = calibrationDisplay_.rightImage.cols;
+        sample.rightHeight = calibrationDisplay_.rightImage.rows;
+        sample.leftCorners = calibrationDisplay_.detection.left.corners;
+        sample.rightCorners = calibrationDisplay_.detection.right.corners;
+        sample.valid = true;
+        validationSamples.push_back(sample);
+        sourceLabel = "Current image pair";
+        if (leftProfile->pattern != calibrationDisplay_.pattern ||
+            rightProfile->pattern != calibrationDisplay_.pattern) {
+            const std::string message =
+                "Selected profile pattern configuration does not match the detected calibration pattern.";
+            setCalibrationNotice(LogLevel::Error, message);
+            panel_.log(LogLevel::Warning, message);
+            return;
+        }
+    } else {
+        const std::string message =
+            "No validation source available. Open a Validation dataset with samples, or load/detect an "
+            "independent image pair in Validation Only mode.";
+        setCalibrationNotice(LogLevel::Warning, message);
+        return;
+    }
+
+    validationLeft_ = IntrinsicCalibration::validateCamera(
+        *leftProfile, validationSamples, true, sourceLabel);
+    validationRight_ = IntrinsicCalibration::validateCamera(
+        *rightProfile, validationSamples, false, sourceLabel);
+    hasValidationResults_ = true;
+    validationSessionDirectory_ = sessionDirectory;
+
+    calibrationDisplay_.leftReprojectedCorners.clear();
+    calibrationDisplay_.rightReprojectedCorners.clear();
+    if (usingSession) {
+        updateDisplayReprojectedCorners(inspectedCalibrationSampleId_);
+    } else {
+        if (validationLeft_.success && !validationLeft_.views.empty()) {
+            calibrationDisplay_.leftReprojectedCorners =
+                validationLeft_.views.front().reprojectedCorners;
+        }
+        if (validationRight_.success && !validationRight_.views.empty()) {
+            calibrationDisplay_.rightReprojectedCorners =
+                validationRight_.views.front().reprojectedCorners;
+        }
+    }
+
+    if (usingSession && validationLeft_.success && validationRight_.success) {
+        CalibrationSessionInfo updated = activeCalibrationSession_;
+        updated.status = (validationLeft_.passed && validationRight_.passed)
+            ? CalibrationSessionStatus::ValidationPassed
+            : CalibrationSessionStatus::ValidationFailed;
+        updateSampleCounts(updated);
+        std::string updateError;
+        if (!calibrationStorage_.updateSessionInfo(updated, updateError)) {
+            panel_.log(
+                LogLevel::Warning,
+                "Validation completed but Validation dataset status could not be updated: " + updateError);
+        } else {
+            activeCalibrationSession_ = updated;
+            refreshCalibrationSessions();
+        }
+    }
+
+    if (validationLeft_.success && validationRight_.success) {
+        std::ostringstream message;
+        message << std::fixed << std::setprecision(4) << "Validation completed (intrinsics fixed, not modified). "
+                << "Left: " << (validationLeft_.passed ? "PASSED" : "FAILED")
+                << " (RMS " << validationLeft_.overallRms << " px, max " << validationLeft_.maxError
+                << " px); Right: " << (validationRight_.passed ? "PASSED" : "FAILED")
+                << " (RMS " << validationRight_.overallRms << " px, max " << validationRight_.maxError
+                << " px). Record status explicitly from Results if desired.";
+        const bool bothPassed = validationLeft_.passed && validationRight_.passed;
+        panel_.log(bothPassed ? LogLevel::Success : LogLevel::Warning, message.str());
+        setCalibrationNotice(bothPassed ? LogLevel::Success : LogLevel::Warning, message.str());
+    } else {
+        std::ostringstream message;
+        message << "Validation could not complete.";
+        if (!validationLeft_.success) {
+            message << " Left: " << validationLeft_.error;
+        }
+        if (!validationRight_.success) {
+            message << " Right: " << validationRight_.error;
+        }
+        panel_.log(LogLevel::Error, message.str());
+        setCalibrationNotice(LogLevel::Error, message.str());
+    }
+}
+
+void Application::saveCalibrationProfile(bool left)
+{
+    const char* sideName = left ? "Left" : "Right";
+    if (!hasActiveCalibrationSession_ ||
+        activeCalibrationSession_.kind != CalibrationSessionKind::FullIntrinsic ||
+        !hasLastCalibrationResults_ ||
+        lastCalibrationSessionDirectory_ != activeCalibrationSession_.directory.generic_string()) {
+        setCalibrationNotice(
+            LogLevel::Warning,
+            "Run Full Calibration on the active Full Calibration dataset before saving profiles.");
+        return;
+    }
+    const IntrinsicCalibrationResult& result = left ? lastCalibrationLeft_ : lastCalibrationRight_;
+    if (!result.success) {
+        setCalibrationNotice(
+            LogLevel::Error,
+            std::string(sideName) + " intrinsic calibration did not succeed; profile cannot be created.");
+        return;
+    }
+    if (!panel_.profileCreationConfirmed()) {
+        const std::string message =
+            "Confirm that the profile belongs to the selected physical camera and current setup before saving.";
+        setCalibrationNotice(LogLevel::Warning, message);
+        return;
+    }
+
+    ProfileCreationInput input;
+    input.label = trimWhitespace(panel_.profileLabel(left));
+    if (input.label.empty()) {
+        setCalibrationNotice(
+            LogLevel::Warning,
+            std::string("Enter a non-empty ") + (left ? "left" : "right") + " profile label.");
+        return;
+    }
+    input.hardware = left ? activeCalibrationSession_.leftCamera : activeCalibrationSession_.rightCamera;
+    input.capture = left ? activeCalibrationSession_.leftCapture : activeCalibrationSession_.rightCapture;
+    if (input.capture.backend.empty()) {
+        input.capture.backend = input.hardware.backend;
+    }
+    input.opticalConfiguration = trimWhitespace(panel_.profileOpticalConfiguration(left));
+    input.focusSetting = trimWhitespace(panel_.profileFocusSetting(left));
+    input.sourceSessionName = activeCalibrationSession_.name;
+    input.sourceSessionDirectory = activeCalibrationSession_.directory.generic_string();
+
+    CameraProfile profile = IntrinsicCalibration::createProfile(result, input);
+    const bool replace = panel_.replaceSelectedProfile(left);
+    std::string error;
+    bool saved = false;
+    if (replace) {
+        const std::string selectedId = left
+            ? panel_.selectedLeftProfileId()
+            : panel_.selectedRightProfileId();
+        if (selectedId.empty()) {
+            setCalibrationNotice(
+                LogLevel::Warning,
+                std::string("Select an existing ") + (left ? "left" : "right") +
+                    " profile before replacing it.");
+            return;
+        }
+        if (findProfileById(selectedId) == nullptr) {
+            setCalibrationNotice(
+                LogLevel::Error,
+                "Selected profile to replace no longer exists: " + selectedId);
+            return;
+        }
+        profile.id = selectedId;
+        saved = profileStorage_.replaceProfile(profile, error);
+    } else {
+        saved = profileStorage_.saveNewProfile(profile, error);
+    }
+    if (!saved) {
+        const std::string message = std::string("Could not save ") + (left ? "left" : "right") +
+            " camera profile: " + error;
+        setCalibrationNotice(LogLevel::Error, message);
+        panel_.log(LogLevel::Error, message);
+        return;
+    }
+
+    refreshCameraProfiles();
+    if (!replace) {
+        panel_.selectProfileForSide(left, profile.id);
+    }
+    if (calibrationUndistortedPreview_ && calibrationDisplay_.hasImage) {
+        refreshCalibrationPreviewTextures();
+    }
+
+    std::ostringstream message;
+    message << (replace ? "Replaced " : "Saved ") << (left ? "left" : "right")
+            << " camera profile " << profile.label << " (" << profile.id << ").";
+    if (!input.hardware.hasHardwareId()) {
+        message << " No hardware identifier was available; identity relies on the label and explicit confirmation.";
+        panel_.log(LogLevel::Warning, message.str());
+    } else {
+        panel_.log(LogLevel::Success, message.str());
+    }
+    setCalibrationNotice(LogLevel::Success, message.str());
+}
+
+void Application::recordValidationStatus(bool left)
+{
+    if (!hasValidationResults_) {
+        setCalibrationNotice(LogLevel::Warning, "No validation result is available to record.");
+        return;
+    }
+    const ValidationReport& report = left ? validationLeft_ : validationRight_;
+    if (!report.success || report.profileId.empty()) {
+        setCalibrationNotice(
+            LogLevel::Error,
+            std::string(left ? "Left" : "Right") + " validation did not complete; profile status unchanged.");
+        return;
+    }
+    const CameraProfile* existing = findProfileById(report.profileId);
+    if (existing == nullptr) {
+        setCalibrationNotice(
+            LogLevel::Error,
+            "Validated profile no longer exists: " + report.profileId);
+        return;
+    }
+
+    CameraProfile updated = *existing;
+    // Intrinsic matrices and distortion are intentionally kept untouched.
+    updated.validationStatus = report.passed
+        ? ProfileValidationStatus::Validated
+        : ProfileValidationStatus::Failed;
+    updated.validationDateUtc = utcNowText();
+    std::ostringstream validationMessage;
+    validationMessage << std::fixed << std::setprecision(4)
+                      << "Independent validation " << (report.passed ? "passed" : "failed")
+                      << ": overall RMS " << report.overallRms << " px, max view " << report.maxError
+                      << " px (" << report.sourceLabel << ").";
+    updated.validationMessage = validationMessage.str();
+
+    std::string error;
+    if (!profileStorage_.replaceProfile(updated, error)) {
+        const std::string message = "Could not record validation status: " + error;
+        setCalibrationNotice(LogLevel::Error, message);
+        panel_.log(LogLevel::Error, message);
+        return;
+    }
+
+    refreshCameraProfiles();
+    if (calibrationUndistortedPreview_ && calibrationDisplay_.hasImage) {
+        refreshCalibrationPreviewTextures();
+    }
+    const std::string message = "Recorded validation status " +
+        std::string(profileValidationStatusText(updated.validationStatus)) +
+        " in profile " + updated.id + " (intrinsics unchanged).";
+    panel_.log(
+        report.passed ? LogLevel::Success : LogLevel::Warning,
+        message);
+    setCalibrationNotice(report.passed ? LogLevel::Success : LogLevel::Warning, message);
+}
+
+void Application::invalidateSelectedProfile(bool left)
+{
+    const std::string profileId = left
+        ? panel_.selectedLeftProfileId()
+        : panel_.selectedRightProfileId();
+    if (profileId.empty()) {
+        setCalibrationNotice(
+            LogLevel::Warning,
+            std::string("Select a ") + (left ? "left" : "right") + " profile to invalidate.");
+        return;
+    }
+    const CameraProfile* existing = findProfileById(profileId);
+    if (existing == nullptr) {
+        setCalibrationNotice(LogLevel::Error, "Selected profile was not found: " + profileId);
+        return;
+    }
+    if (existing->validationStatus == ProfileValidationStatus::Invalidated) {
+        setCalibrationNotice(LogLevel::Info, "Selected profile is already invalidated: " + profileId);
+        return;
+    }
+
+    CameraProfile updated = *existing;
+    updated.validationStatus = ProfileValidationStatus::Invalidated;
+    updated.validationDateUtc = utcNowText();
+    updated.validationMessage = "Invalidated explicitly by user.";
+    std::string error;
+    if (!profileStorage_.replaceProfile(updated, error)) {
+        const std::string message = "Could not invalidate profile: " + error;
+        setCalibrationNotice(LogLevel::Error, message);
+        panel_.log(LogLevel::Error, message);
+        return;
+    }
+
+    refreshCameraProfiles();
+    if (calibrationUndistortedPreview_ && calibrationDisplay_.hasImage) {
+        refreshCalibrationPreviewTextures();
+    }
+    const std::string message =
+        "Invalidated profile " + profileId + ". Intrinsics remain stored for inspection; "
+        "Quick Recalibration and Validation will reject it.";
+    panel_.log(LogLevel::Warning, message);
+    setCalibrationNotice(LogLevel::Warning, message);
+}
+
+void Application::setCalibrationSampleExcluded(std::uint32_t sampleId, bool excluded)
+{
+    if (!hasActiveCalibrationSession_) {
+        setCalibrationNotice(LogLevel::Warning, "No active calibration dataset.");
+        return;
+    }
+    const auto found = std::find_if(
+        activeCalibrationSamples_.begin(),
+        activeCalibrationSamples_.end(),
+        [sampleId](const CalibrationSample& sample) { return sample.id == sampleId; });
+    if (found == activeCalibrationSamples_.end() || !found->valid) {
+        setCalibrationNotice(LogLevel::Warning, "Only valid calibration samples can be included or excluded.");
+        return;
+    }
+
+    std::string error;
+    if (!calibrationStorage_.setSampleExcluded(
+            activeCalibrationSession_.directory, sampleId, excluded, error)) {
+        const std::string message = "Could not update sample inclusion: " + error;
+        setCalibrationNotice(LogLevel::Error, message);
+        panel_.log(LogLevel::Error, message);
+        return;
+    }
+
+    found->excluded = excluded;
+    updateSampleCounts(activeCalibrationSession_);
+    panel_.setCalibrationSamples(activeCalibrationSamples_);
+    resetLatestCalibrationResults();
+    refreshCalibrationSessions();
+
+    const std::string message = (excluded ? "Excluded " : "Included ") +
+        std::string("calibration sample ") + CalibrationStorage::formatId(sampleId) +
+        ". Inclusion is reversible; run calibration/validation again after changing samples.";
+    panel_.log(LogLevel::Info, message);
+    setCalibrationNotice(LogLevel::Info, message);
 }
 
 bool Application::hasCurrentPendingDetection() const
@@ -933,29 +2038,19 @@ void Application::pollCalibrationDetection()
         setCalibrationNotice(LogLevel::Error, "Pattern detection failed: " + asyncError);
     }
 
-    if (calibrationSource_ == CalibrationSourceKind::Live) {
-        if (!calibrationLeftTexture_.upload(completed.left) ||
-            !calibrationRightTexture_.upload(completed.right)) {
-            panel_.log(LogLevel::Error, "Failed to upload a calibration snapshot to an OpenGL texture.");
-            setCalibrationNotice(LogLevel::Error, "Could not upload calibration snapshot to OpenGL.");
-            calibrationLeftTexture_.release();
-            calibrationRightTexture_.release();
-            calibrationDisplay_ = CalibrationDisplayState{};
-            return;
-        }
-        calibrationDisplay_.leftImage = completed.left;
-        calibrationDisplay_.rightImage = completed.right;
-        calibrationDisplay_.hasImage = true;
-        calibrationDisplay_.detection = std::move(result);
-        calibrationDisplay_.pattern = completed.pattern;
-        calibrationCapturedAt_ = completed.capturedAt;
-    } else {
-        calibrationDisplay_.leftImage = completed.left;
-        calibrationDisplay_.rightImage = completed.right;
-        calibrationDisplay_.hasImage = true;
-        calibrationDisplay_.detection = std::move(result);
-        calibrationDisplay_.pattern = completed.pattern;
-        calibrationCapturedAt_ = completed.capturedAt;
+    calibrationDisplay_.leftImage = completed.left;
+    calibrationDisplay_.rightImage = completed.right;
+    calibrationDisplay_.hasImage = true;
+    calibrationDisplay_.detection = std::move(result);
+    calibrationDisplay_.pattern = completed.pattern;
+    calibrationDisplay_.leftReprojectedCorners.clear();
+    calibrationDisplay_.rightReprojectedCorners.clear();
+    calibrationCapturedAt_ = completed.capturedAt;
+
+    refreshCalibrationPreviewTextures();
+    if (!calibrationLeftTexture_.valid() || !calibrationRightTexture_.valid()) {
+        panel_.log(LogLevel::Error, "Failed to upload a calibration snapshot to an OpenGL texture.");
+        setCalibrationNotice(LogLevel::Error, "Could not upload calibration snapshot to OpenGL.");
     }
 }
 
@@ -1025,6 +2120,8 @@ void Application::invalidateCalibrationDisplayForPattern()
     ++calibrationGeneration_;
     calibrationDisplay_.detection = StereoDetection{};
     calibrationDisplay_.pattern = PatternConfig{};
+    calibrationDisplay_.leftReprojectedCorners.clear();
+    calibrationDisplay_.rightReprojectedCorners.clear();
     if (calibrationSource_ == CalibrationSourceKind::OfflinePair) {
         offlineDetectionNeeded_ = calibrationDisplay_.hasImage;
     }
@@ -1072,19 +2169,20 @@ void Application::loadOfflineCalibrationPair(
     calibrationCapturedAt_ = std::chrono::system_clock::now();
     inspectedCalibrationSampleId_ = 0;
 
-    if (!calibrationLeftTexture_.upload(left) || !calibrationRightTexture_.upload(right)) {
-        calibrationLeftTexture_.release();
-        calibrationRightTexture_.release();
+    calibrationDisplay_.leftReprojectedCorners.clear();
+    calibrationDisplay_.rightReprojectedCorners.clear();
+    calibrationDisplay_.hasImage = true;
+    calibrationDisplay_.leftImage = left;
+    calibrationDisplay_.rightImage = right;
+    refreshCalibrationPreviewTextures();
+    if (!calibrationLeftTexture_.valid() || !calibrationRightTexture_.valid()) {
+        calibrationDisplay_ = CalibrationDisplayState{};
         const std::string message =
             "Could not upload the offline image pair to OpenGL textures (8-bit images are required).";
         setCalibrationNotice(LogLevel::Error, message);
         panel_.log(LogLevel::Error, message);
         return;
     }
-
-    calibrationDisplay_.hasImage = true;
-    calibrationDisplay_.leftImage = left;
-    calibrationDisplay_.rightImage = right;
     offlineDetectionNeeded_ = true;
 
     panel_.log(
@@ -1103,6 +2201,9 @@ void Application::useLiveCalibrationSource()
     inspectedCalibrationSampleId_ = 0;
     calibrationLeftTexture_.release();
     calibrationRightTexture_.release();
+    calibrationPreviewUndistorted_ = false;
+    previewTexturesLeftProfileId_.clear();
+    previewTexturesRightProfileId_.clear();
 
     setCalibrationNotice(
         LogLevel::Info,
@@ -1113,43 +2214,23 @@ void Application::useLiveCalibrationSource()
 
 void Application::newCalibrationSession()
 {
-    const PatternConfig pattern = panel_.patternConfig();
-    if (!pattern.valid()) {
-        const std::string message = "Cannot create a calibration session with an invalid pattern configuration.";
-        setCalibrationNotice(LogLevel::Error, message);
-        panel_.log(LogLevel::Error, message);
-        return;
-    }
-
     CalibrationSessionInfo created;
     std::string error;
-    if (!calibrationStorage_.createSession(pattern, created, error)) {
-        setCalibrationNotice(LogLevel::Error, "Could not create calibration session: " + error);
-        panel_.log(LogLevel::Error, "Could not create calibration session: " + error);
+    if (!createWorkflowSession(created, error)) {
+        setCalibrationNotice(LogLevel::Error, "Could not create calibration dataset: " + error);
+        panel_.log(LogLevel::Error, "Could not create calibration dataset: " + error);
         return;
     }
 
-    if (calibrationSource_ == CalibrationSourceKind::SessionSample) {
-        calibrationSource_ = CalibrationSourceKind::Live;
-        ++calibrationGeneration_;
-        calibrationDisplay_ = CalibrationDisplayState{};
-        calibrationCapturedAt_ = {};
-        inspectedCalibrationSampleId_ = 0;
-        offlineDetectionNeeded_ = false;
-        calibrationLeftTexture_.release();
-        calibrationRightTexture_.release();
+    std::ostringstream message;
+    message << "Created calibration dataset " << created.name << " ["
+            << CalibrationStorage::sessionKindText(created.kind) << "] ("
+            << created.directory.generic_string() << ").";
+    if (created.kind == CalibrationSessionKind::QuickStereoRecalibration) {
+        message << " Status: pending extrinsic calibration (v0.4); selected intrinsic profiles preserved.";
     }
-
-    hasActiveCalibrationSession_ = true;
-    activeCalibrationSession_ = created;
-    activeCalibrationSamples_.clear();
-    panel_.setCalibrationSamples(activeCalibrationSamples_);
-    refreshCalibrationSessions();
-
-    panel_.log(
-        LogLevel::Success,
-        "Created calibration session " + created.name + " (" + created.directory.generic_string() + ").");
-    setCalibrationNotice(LogLevel::Success, "Created calibration session " + created.name + ".");
+    panel_.log(LogLevel::Success, message.str());
+    setCalibrationNotice(LogLevel::Success, message.str());
 }
 
 void Application::openCalibrationSession(const std::string& directory)
@@ -1188,6 +2269,25 @@ void Application::openCalibrationSession(const std::string& directory)
     panel_.setCalibrationSamples(activeCalibrationSamples_);
     panel_.setPatternConfig(info.pattern);
 
+    switch (info.kind) {
+    case CalibrationSessionKind::QuickStereoRecalibration:
+        panel_.setWorkflowMode(CalibrationWorkflowMode::QuickRecalibration);
+        break;
+    case CalibrationSessionKind::Validation:
+        panel_.setWorkflowMode(CalibrationWorkflowMode::ValidationOnly);
+        break;
+    case CalibrationSessionKind::FullIntrinsic:
+    default:
+        panel_.setWorkflowMode(CalibrationWorkflowMode::FullCalibration);
+        break;
+    }
+    if (info.kind != CalibrationSessionKind::FullIntrinsic ||
+        !info.leftProfileId.empty() || !info.rightProfileId.empty()) {
+        panel_.setSelectedProfiles(info.leftProfileId, info.rightProfileId);
+    }
+    panel_.setRigConfiguration(info.rig);
+    resetLatestCalibrationResults();
+
     if (previousPattern != info.pattern &&
         calibrationSource_ != CalibrationSourceKind::SessionSample) {
         invalidateCalibrationDisplayForPattern();
@@ -1196,9 +2296,14 @@ void Application::openCalibrationSession(const std::string& directory)
     refreshCalibrationSessions();
 
     std::ostringstream message;
-    message << "Opened calibration session " << info.name << " ("
-            << info.sampleCount << " samples, " << info.invalidCount << " invalid).";
-    panel_.log(LogLevel::Info, message.str());
+    message << "Opened calibration dataset " << info.name << " ["
+            << CalibrationStorage::sessionKindText(info.kind) << "] ("
+            << info.sampleCount << " samples, " << info.invalidCount << " invalid, "
+            << info.excludedCount << " excluded) - "
+            << CalibrationStorage::sessionStatusText(info.status) << '.';
+    panel_.log(
+        info.invalidCount > 0 ? LogLevel::Warning : LogLevel::Info,
+        message.str());
     setCalibrationNotice(
         info.invalidCount > 0 ? LogLevel::Warning : LogLevel::Success,
         message.str());
@@ -1233,16 +2338,96 @@ void Application::saveCalibrationPair()
 
     if (!hasActiveCalibrationSession_) {
         CalibrationSessionInfo created;
-        std::string error;
-        if (!calibrationStorage_.createSession(calibrationDisplay_.pattern, created, error)) {
-            setCalibrationNotice(LogLevel::Error, "Could not create calibration session: " + error);
-            panel_.log(LogLevel::Error, "Could not create calibration session: " + error);
+        std::string createError;
+        if (!createWorkflowSession(created, createError)) {
+            setCalibrationNotice(LogLevel::Error, "Could not create calibration dataset: " + createError);
+            panel_.log(LogLevel::Error, "Could not create calibration dataset: " + createError);
             return;
         }
-        hasActiveCalibrationSession_ = true;
-        activeCalibrationSession_ = created;
-        activeCalibrationSamples_.clear();
-        panel_.setCalibrationSamples(activeCalibrationSamples_);
+    }
+
+    {
+        CalibrationSessionKind expectedKind = CalibrationSessionKind::FullIntrinsic;
+        if (panel_.workflowMode() == CalibrationWorkflowMode::QuickRecalibration) {
+            expectedKind = CalibrationSessionKind::QuickStereoRecalibration;
+        } else if (panel_.workflowMode() == CalibrationWorkflowMode::ValidationOnly) {
+            expectedKind = CalibrationSessionKind::Validation;
+        }
+        if (activeCalibrationSession_.kind != expectedKind) {
+            const std::string message =
+                "Active dataset kind does not match the selected workflow mode. "
+                "Open/create a matching dataset or switch workflow mode before saving.";
+            setCalibrationNotice(LogLevel::Warning, message);
+            panel_.log(LogLevel::Warning, message);
+            return;
+        }
+    }
+
+    if (hasActiveCalibrationSession_ && calibrationSource_ == CalibrationSourceKind::Live) {
+        const CameraIdentity currentLeft = cameraIdentityFromDevice(panel_.leftDevice());
+        const CameraIdentity currentRight = cameraIdentityFromDevice(panel_.rightDevice());
+        if ((activeCalibrationSession_.leftCamera.hasHardwareId() &&
+                currentLeft.hasHardwareId() &&
+                activeCalibrationSession_.leftCamera.deviceId != currentLeft.deviceId) ||
+            (activeCalibrationSession_.rightCamera.hasHardwareId() &&
+                currentRight.hasHardwareId() &&
+                activeCalibrationSession_.rightCamera.deviceId != currentRight.deviceId)) {
+            const std::string message =
+                "The selected live camera hardware identity differs from the active dataset. "
+                "Create a new dataset for a different camera configuration.";
+            setCalibrationNotice(LogLevel::Error, message);
+            panel_.log(LogLevel::Warning, message);
+            return;
+        }
+    }
+
+    if (activeCalibrationSession_.kind != CalibrationSessionKind::FullIntrinsic) {
+        bool profilesMatch = true;
+        std::string profileError;
+        auto checkSide = [&](bool left, const std::string& profileId) {
+            if (!profilesMatch) {
+                return;
+            }
+            const char* side = left ? "Left" : "Right";
+            if (profileId.empty()) {
+                profilesMatch = false;
+                profileError = std::string(side) + " profile reference is missing from this dataset.";
+                return;
+            }
+            const CameraProfile* profile = findProfileById(profileId);
+            if (profile == nullptr) {
+                profilesMatch = false;
+                profileError = std::string(side) + " referenced profile was not found: " + profileId;
+                return;
+            }
+            if (!profile->usable()) {
+                profilesMatch = false;
+                profileError = std::string(side) + " referenced profile is invalid or failed validation: " + profileId;
+                return;
+            }
+            const cv::Mat& image = left ? calibrationDisplay_.leftImage : calibrationDisplay_.rightImage;
+            if (image.cols != profile->imageWidth || image.rows != profile->imageHeight) {
+                std::ostringstream message;
+                message << side << " image resolution " << image.cols << " x " << image.rows
+                        << " does not match profile " << profileId << " (" << profile->imageWidth
+                        << " x " << profile->imageHeight << ").";
+                profilesMatch = false;
+                profileError = message.str();
+                return;
+            }
+            if (profile->pattern != activeCalibrationSession_.pattern) {
+                profilesMatch = false;
+                profileError = std::string(side) +
+                    " profile pattern configuration does not match the active dataset pattern.";
+            }
+        };
+        checkSide(true, activeCalibrationSession_.leftProfileId);
+        checkSide(false, activeCalibrationSession_.rightProfileId);
+        if (!profilesMatch) {
+            setCalibrationNotice(LogLevel::Error, profileError);
+            panel_.log(LogLevel::Warning, profileError);
+            return;
+        }
     }
 
     CalibrationSaveInput input;
@@ -1264,14 +2449,9 @@ void Application::saveCalibrationPair()
     }
 
     activeCalibrationSamples_.push_back(saved);
-    activeCalibrationSession_.sampleCount = activeCalibrationSamples_.size();
-    activeCalibrationSession_.invalidCount = 0;
-    for (const CalibrationSample& sample : activeCalibrationSamples_) {
-        if (!sample.valid) {
-            ++activeCalibrationSession_.invalidCount;
-        }
-    }
+    updateSampleCounts(activeCalibrationSession_);
     panel_.setCalibrationSamples(activeCalibrationSamples_);
+    resetLatestCalibrationResults();
     refreshCalibrationSessions();
 
     const std::string sampleId = CalibrationStorage::formatId(saved.id);
@@ -1318,14 +2498,9 @@ void Application::deleteCalibrationSample(std::uint32_t sampleId)
             activeCalibrationSamples_.end(),
             [sampleId](const CalibrationSample& sample) { return sample.id == sampleId; }),
         activeCalibrationSamples_.end());
-    activeCalibrationSession_.sampleCount = activeCalibrationSamples_.size();
-    activeCalibrationSession_.invalidCount = 0;
-    for (const CalibrationSample& sample : activeCalibrationSamples_) {
-        if (!sample.valid) {
-            ++activeCalibrationSession_.invalidCount;
-        }
-    }
+    updateSampleCounts(activeCalibrationSession_);
     panel_.setCalibrationSamples(activeCalibrationSamples_);
+    resetLatestCalibrationResults();
 
     if (calibrationSource_ == CalibrationSourceKind::SessionSample &&
         inspectedCalibrationSampleId_ == sampleId) {
@@ -1337,6 +2512,9 @@ void Application::deleteCalibrationSample(std::uint32_t sampleId)
         offlineDetectionNeeded_ = false;
         calibrationLeftTexture_.release();
         calibrationRightTexture_.release();
+        calibrationPreviewUndistorted_ = false;
+        previewTexturesLeftProfileId_.clear();
+        previewTexturesRightProfileId_.clear();
     }
 
     refreshCalibrationSessions();
@@ -1408,20 +2586,19 @@ void Application::inspectCalibrationSample(std::uint32_t sampleId)
     calibrationCapturedAt_ = {};
     calibrationDisplay_ = CalibrationDisplayState{};
 
-    if (!calibrationLeftTexture_.upload(left) || !calibrationRightTexture_.upload(right)) {
-        calibrationLeftTexture_.release();
-        calibrationRightTexture_.release();
+    calibrationDisplay_.hasImage = true;
+    calibrationDisplay_.leftImage = left;
+    calibrationDisplay_.rightImage = right;
+    calibrationDisplay_.pattern = activeCalibrationSession_.pattern;
+    refreshCalibrationPreviewTextures();
+    if (!calibrationLeftTexture_.valid() || !calibrationRightTexture_.valid()) {
+        calibrationDisplay_ = CalibrationDisplayState{};
         const std::string message =
             "Could not upload stored sample images to OpenGL textures.";
         setCalibrationNotice(LogLevel::Error, message);
         panel_.log(LogLevel::Error, message);
         return;
     }
-
-    calibrationDisplay_.hasImage = true;
-    calibrationDisplay_.leftImage = left;
-    calibrationDisplay_.rightImage = right;
-    calibrationDisplay_.pattern = activeCalibrationSession_.pattern;
 
     const int expected = activeCalibrationSession_.pattern.cornerCount();
     const DetectionStatus status =
@@ -1436,6 +2613,8 @@ void Application::inspectCalibrationSample(std::uint32_t sampleId)
     calibrationDisplay_.detection.right.expectedCorners = expected;
     calibrationDisplay_.detection.right.corners = sample.rightCorners;
     calibrationDisplay_.detection.right.error = sample.valid ? "" : sample.validationError;
+
+    updateDisplayReprojectedCorners(sampleId);
 
     const std::string sampleIdText = CalibrationStorage::formatId(sampleId);
     if (sample.valid) {

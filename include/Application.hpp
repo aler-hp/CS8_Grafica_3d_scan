@@ -5,11 +5,14 @@
 #include <filesystem>
 #include <future>
 #include <string>
+#include <vector>
 
 #include "CalibrationDetector.hpp"
 #include "CalibrationStorage.hpp"
+#include "CameraProfiles.hpp"
 #include "CapturePanel.hpp"
 #include "CaptureStorage.hpp"
+#include "IntrinsicCalibration.hpp"
 #include "StereoCapture.hpp"
 #include "Texture2D.hpp"
 
@@ -30,6 +33,8 @@ struct CalibrationDisplayState {
     cv::Mat rightImage;
     StereoDetection detection;
     PatternConfig pattern;
+    std::vector<cv::Point2f> leftReprojectedCorners;
+    std::vector<cv::Point2f> rightReprojectedCorners;
 };
 
 class Application {
@@ -45,6 +50,12 @@ public:
     const std::string& fatalError() const { return fatalError_; }
 
 private:
+    struct CameraConfigurationSnapshot {
+        CameraIdentity identity;
+        int width = 0;
+        int height = 0;
+    };
+
     bool initialize();
     void shutdown();
     bool failInitialization(const std::string& message);
@@ -63,6 +74,7 @@ private:
     void renderFrame();
 
     void refreshCalibrationSessions();
+    void refreshCameraProfiles();
     void pollCalibrationDetection();
     void maybeStartCalibrationDetection();
     void launchCalibrationDetection(
@@ -76,11 +88,31 @@ private:
     void loadOfflineCalibrationPair(const std::string& leftPath, const std::string& rightPath);
     void useLiveCalibrationSource();
     void newCalibrationSession();
+    bool createWorkflowSession(CalibrationSessionInfo& created, std::string& error);
     void openCalibrationSession(const std::string& directory);
     void saveCalibrationPair();
     void deleteCalibrationSample(std::uint32_t sampleId);
+    void setCalibrationSampleExcluded(std::uint32_t sampleId, bool excluded);
     void inspectCalibrationSample(std::uint32_t sampleId);
     void setCalibrationNotice(LogLevel level, const std::string& message);
+
+    void runIntrinsicCalibration();
+    void runValidation();
+    void saveCalibrationProfile(bool left);
+    void recordValidationStatus(bool left);
+    void invalidateSelectedProfile(bool left);
+    void resetLatestCalibrationResults();
+    void updateSampleCounts(CalibrationSessionInfo& info) const;
+    void updateDisplayReprojectedCorners(std::uint32_t sampleId);
+    void refreshCalibrationPreviewTextures();
+    void syncCalibrationPreviewForProfileChanges();
+    void writeCaptureSessionMetadata();
+
+    CameraIdentity cameraIdentityFromDevice(const DeviceInfo* device) const;
+    CameraConfigurationSnapshot cameraConfigurationSnapshot(bool left) const;
+    CaptureConfiguration currentCaptureConfiguration(bool left) const;
+    bool selectedProfilesCompatible(std::string& reason) const;
+    const CameraProfile* findProfileById(const std::string& profileId) const;
 
     static void glfwErrorCallback(int error, const char* description);
     std::string glString(unsigned int name) const;
@@ -96,6 +128,7 @@ private:
     StereoCapture capture_;
     CaptureStorage storage_;
     CalibrationStorage calibrationStorage_;
+    CameraProfileStorage profileStorage_;
     CapturePanel panel_;
     Texture2D leftTexture_;
     Texture2D rightTexture_;
@@ -120,4 +153,22 @@ private:
     CalibrationSessionInfo activeCalibrationSession_;
     std::vector<CalibrationSample> activeCalibrationSamples_;
     std::uint32_t inspectedCalibrationSampleId_ = 0;
+
+    std::vector<CameraProfile> cameraProfiles_;
+    bool hasLastCalibrationResults_ = false;
+    IntrinsicCalibrationResult lastCalibrationLeft_;
+    IntrinsicCalibrationResult lastCalibrationRight_;
+    std::string lastCalibrationSessionDirectory_;
+    std::vector<cv::Point2f> calibrationCoverageLeft_;
+    std::vector<cv::Point2f> calibrationCoverageRight_;
+
+    bool hasValidationResults_ = false;
+    ValidationReport validationLeft_;
+    ValidationReport validationRight_;
+    std::string validationSessionDirectory_;
+
+    bool calibrationUndistortedPreview_ = false;
+    bool calibrationPreviewUndistorted_ = false;
+    std::string previewTexturesLeftProfileId_;
+    std::string previewTexturesRightProfileId_;
 };

@@ -28,6 +28,8 @@ add_executable(StereoScanner
     src/CapturePanel.cpp
     src/CalibrationDetector.cpp
     src/CalibrationStorage.cpp
+    src/CameraProfiles.cpp
+    src/IntrinsicCalibration.cpp
 )
 
 target_include_directories(StereoScanner PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
@@ -68,6 +70,9 @@ add_executable(CalibrationTests
     tests/calibration_tests.cpp
     src/CalibrationDetector.cpp
     src/CalibrationStorage.cpp
+    src/CameraProfiles.cpp
+    src/IntrinsicCalibration.cpp
+    src/CaptureStorage.cpp
 )
 
 target_include_directories(CalibrationTests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")

@@ -11,7 +11,9 @@
 
 #include "CalibrationDetector.hpp"
 #include "CalibrationStorage.hpp"
+#include "CameraProfiles.hpp"
 #include "CaptureStorage.hpp"
+#include "IntrinsicCalibration.hpp"
 #include "StereoCapture.hpp"
 
 enum class LogLevel {
@@ -30,6 +32,12 @@ enum class CalibrationSourceKind {
     Live,
     OfflinePair,
     SessionSample
+};
+
+enum class CalibrationWorkflowMode {
+    FullCalibration,
+    QuickRecalibration,
+    ValidationOnly
 };
 
 struct LogEntry {
@@ -53,11 +61,18 @@ struct PanelCameraView {
 
     bool showDetection = false;
     bool patternDetected = false;
+    bool undistortedPreview = false;
     int detectedCorners = 0;
     int expectedCorners = 0;
     int patternColumns = 0;
     int patternRows = 0;
     std::vector<cv::Point2f> corners;
+    std::vector<cv::Point2f> reprojectedCorners;
+};
+
+struct ProfileCompatibilityEntry {
+    std::string profileId;
+    ProfileCompatibility compatibility;
 };
 
 struct PanelContext {
@@ -83,6 +98,25 @@ struct PanelContext {
     std::string activeCalibrationSessionName;
     std::string activeCalibrationSessionDirectory;
     PatternConfig activeCalibrationPattern;
+    CalibrationSessionKind activeCalibrationSessionKind = CalibrationSessionKind::FullIntrinsic;
+    CalibrationSessionStatus activeCalibrationSessionStatus = CalibrationSessionStatus::Collecting;
+    std::string activeLeftProfileId;
+    std::string activeRightProfileId;
+    RigConfiguration activeRig;
+
+    bool profileStorageReady = false;
+    std::vector<ProfileCompatibilityEntry> leftProfileCompatibility;
+    std::vector<ProfileCompatibilityEntry> rightProfileCompatibility;
+
+    bool undistortedPreview = false;
+    bool undistortedPreviewAvailable = false;
+
+    const IntrinsicCalibrationResult* calibrationLeftResult = nullptr;
+    const IntrinsicCalibrationResult* calibrationRightResult = nullptr;
+    const ValidationReport* validationLeftReport = nullptr;
+    const ValidationReport* validationRightReport = nullptr;
+    std::vector<cv::Point2f> calibrationCoverageLeft;
+    std::vector<cv::Point2f> calibrationCoverageRight;
 };
 
 struct PanelActions {
@@ -101,6 +135,20 @@ struct PanelActions {
     std::uint32_t calibrationSampleToDelete = 0;
     bool inspectCalibrationSample = false;
     std::uint32_t calibrationSampleToInspect = 0;
+    bool setSampleExcluded = false;
+    std::uint32_t calibrationSampleToToggleExclusion = 0;
+    bool calibrationSampleExclude = false;
+
+    bool calibrateIntrinsics = false;
+    bool validateProfiles = false;
+    bool saveProfileLeft = false;
+    bool saveProfileRight = false;
+    bool recordValidationLeft = false;
+    bool recordValidationRight = false;
+    bool invalidateLeftProfile = false;
+    bool invalidateRightProfile = false;
+    bool setUndistortedPreview = false;
+    bool undistortedPreview = false;
 };
 
 // Builds the whole application UI and translates widget interaction into
@@ -119,6 +167,11 @@ public:
     void setCalibrationSamples(const std::vector<CalibrationSample>& samples);
     void setPatternConfig(const PatternConfig& config);
     void setCalibrationNotice(LogLevel level, std::string message);
+    void setCameraProfiles(std::vector<CameraProfile> profiles);
+    void setWorkflowMode(CalibrationWorkflowMode mode);
+    void setSelectedProfiles(const std::string& leftProfileId, const std::string& rightProfileId);
+    void selectProfileForSide(bool left, const std::string& profileId);
+    void setRigConfiguration(const RigConfiguration& rig);
 
     PanelActions draw(const PanelContext& context);
 
@@ -128,6 +181,16 @@ public:
     bool hasValidCameraSelection() const;
     AppTab activeTab() const { return activeTab_; }
     PatternConfig patternConfig() const;
+    CalibrationWorkflowMode workflowMode() const { return workflowMode_; }
+    std::string selectedLeftProfileId() const { return leftProfileId_; }
+    std::string selectedRightProfileId() const { return rightProfileId_; }
+    bool configurationConfirmed() const { return configurationConfirmed_; }
+    RigConfiguration rigConfiguration() const;
+    std::string profileLabel(bool left) const;
+    std::string profileOpticalConfiguration(bool left) const;
+    std::string profileFocusSetting(bool left) const;
+    bool profileCreationConfirmed() const { return profileCreationConfirmed_; }
+    bool replaceSelectedProfile(bool left) const;
     std::string selectedCalibrationSessionPath() const { return selectedSessionDirectory_; }
     std::string offlineLeftPath() const { return std::string(offlineLeftPath_); }
     std::string offlineRightPath() const { return std::string(offlineRightPath_); }
@@ -146,8 +209,28 @@ private:
     void drawCalibrationViewers(const PanelContext& context, float height);
     void drawCalibrationControls(const PanelContext& context, PanelActions& actions, float height);
     void drawCalibrationDataset(const PanelContext& context, PanelActions& actions, float height);
+    void drawWorkflowSection(const PanelContext& context, PanelActions& actions);
+    void drawProfileSection(const PanelContext& context, PanelActions& actions);
+    void drawRigSection();
+    void drawFullCalibrationSection(const PanelContext& context, PanelActions& actions);
+    void drawQuickRecalibrationSection(const PanelContext& context, PanelActions& actions);
+    void drawValidationSection(const PanelContext& context, PanelActions& actions);
+    void drawPatternSection(const PanelContext& context, PanelActions& actions);
+    void drawOfflineSection(const PanelContext& context, PanelActions& actions);
+    void drawDatasetTab(const PanelContext& context, PanelActions& actions);
+    void drawProfilesTab(const PanelContext& context, PanelActions& actions);
+    void drawResultsTab(const PanelContext& context, PanelActions& actions);
+    void drawCoveragePlot(
+        const char* id,
+        const std::vector<cv::Point2f>& points,
+        int imageWidth,
+        int imageHeight);
     void drawBottomPanels(const PanelContext& context, float height);
     void drawStatusBar(const PanelContext& context);
+    const CameraProfile* findProfile(const std::string& profileId) const;
+    const ProfileCompatibility* findCompatibility(
+        const std::vector<ProfileCompatibilityEntry>& entries,
+        const std::string& profileId) const;
     std::string deviceLabel(int slot) const;
     int findDeviceSlot(const std::string& deviceId) const;
 
@@ -163,7 +246,7 @@ private:
 
     int patternColumns_ = 9;
     int patternRows_ = 6;
-    double patternSquareSizeMm_ = 25.0;
+    double patternSquareSizeMm_ = 22.4;
     char offlineLeftPath_[512] = {};
     char offlineRightPath_[512] = {};
 
@@ -172,6 +255,30 @@ private:
     std::string selectedSessionDirectory_;
     LogLevel calibrationNoticeLevel_ = LogLevel::Info;
     std::string calibrationNotice_;
+
+    CalibrationWorkflowMode workflowMode_ = CalibrationWorkflowMode::FullCalibration;
+    bool configurationConfirmed_ = false;
+    std::vector<CameraProfile> cameraProfiles_;
+    std::string leftProfileId_;
+    std::string rightProfileId_;
+    std::string selectedProfileDetailsId_;
+
+    char profileLabelLeft_[128] = "Left camera";
+    char profileLabelRight_[128] = "Right camera";
+    char opticalLeft_[160] = {};
+    char opticalRight_[160] = {};
+    char focusLeft_[160] = {};
+    char focusRight_[160] = {};
+    bool profileCreationConfirmed_ = false;
+    bool replaceLeftProfile_ = false;
+    bool replaceRightProfile_ = false;
+
+    bool rigHasBaseline_ = false;
+    double rigBaselineMm_ = 0.0;
+    bool rigHasWorkingDistance_ = false;
+    double rigWorkingDistanceMm_ = 0.0;
+    char rigPositioning_[256] = {};
+    char rigNotes_[256] = {};
 
     std::vector<DeviceInfo> detectedDevices_;
     std::deque<LogEntry> logs_;

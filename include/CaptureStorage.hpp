@@ -8,6 +8,8 @@
 
 #include <opencv2/core.hpp>
 
+#include "CalibrationStorage.hpp"
+
 struct CaptureInput {
     cv::Mat left;
     cv::Mat right;
@@ -37,6 +39,22 @@ struct SaveResult {
     CaptureRecord record;
 };
 
+// Session-level metadata for the normal object acquisition dataset. It is
+// written to session.yml in the capture root and references the selected
+// camera profiles and physical rig configuration without changing the existing
+// left/right/metadata.csv layout.
+struct CaptureSessionMetadata {
+    std::string leftProfileId;
+    std::string rightProfileId;
+    CameraIdentity leftCamera;
+    CameraIdentity rightCamera;
+    CaptureConfiguration leftCapture;
+    CaptureConfiguration rightCapture;
+    PatternConfig pattern;
+    RigConfiguration rig;
+    std::string stereoCalibrationStatus = "not_calibrated";
+};
+
 class CaptureStorage {
 public:
     explicit CaptureStorage(std::filesystem::path root);
@@ -49,6 +67,8 @@ public:
     // Encodes both images before touching the filesystem, chooses a common
     // non-existing identifier, writes both PNGs and appends one metadata row.
     SaveResult savePair(const CaptureInput& input);
+
+    bool writeSessionMetadata(const CaptureSessionMetadata& metadata, std::string& error) const;
 
     const std::filesystem::path& root() const { return root_; }
     const std::vector<CaptureRecord>& history() const { return history_; }

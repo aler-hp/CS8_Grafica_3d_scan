@@ -8,7 +8,7 @@
 struct PatternConfig {
     int columns = 9;          // Inner corners along a row.
     int rows = 6;             // Inner corners along a column.
-    double squareSizeMm = 25.0;
+    double squareSizeMm = 22.4;
 
     bool valid() const;
     int cornerCount() const { return columns * rows; }

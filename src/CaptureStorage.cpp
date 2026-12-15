@@ -169,6 +169,50 @@ std::string trimCarriageReturn(std::string line)
     return line;
 }
 
+void writeCameraIdentityYaml(cv::FileStorage& storage, const char* name, const CameraIdentity& identity)
+{
+    storage << name << "{";
+    storage << "device_id" << identity.deviceId;
+    storage << "name" << identity.name;
+    storage << "short_id" << identity.shortId;
+    storage << "device_index" << identity.deviceIndex;
+    storage << "backend" << identity.backend;
+    storage << "}";
+}
+
+void writeCaptureConfigurationYaml(cv::FileStorage& storage, const char* name, const CaptureConfiguration& capture)
+{
+    storage << name << "{";
+    storage << "width" << capture.width;
+    storage << "height" << capture.height;
+    storage << "fps" << capture.fps;
+    storage << "fourcc" << capture.fourcc;
+    storage << "backend" << capture.backend;
+    storage << "}";
+}
+
+void writeRigConfigurationYaml(cv::FileStorage& storage, const char* name, const RigConfiguration& rig)
+{
+    storage << name << "{";
+    storage << "has_baseline" << (rig.hasBaseline ? 1 : 0);
+    storage << "baseline_mm" << rig.baselineMm;
+    storage << "has_working_distance" << (rig.hasWorkingDistance ? 1 : 0);
+    storage << "working_distance_mm" << rig.workingDistanceMm;
+    storage << "camera_positioning" << rig.cameraPositioning;
+    storage << "notes" << rig.notes;
+    storage << "}";
+}
+
+void writePatternYaml(cv::FileStorage& storage, const PatternConfig& pattern)
+{
+    storage << "pattern" << "{";
+    storage << "columns" << pattern.columns;
+    storage << "rows" << pattern.rows;
+    storage << "square_size_mm" << pattern.squareSizeMm;
+    storage << "unit" << "mm";
+    storage << "}";
+}
+
 } // namespace
 
 CaptureStorage::CaptureStorage(std::filesystem::path root)
@@ -339,6 +383,68 @@ SaveResult CaptureStorage::savePair(const CaptureInput& input)
         result.error = std::string("Unexpected error while storing a pair: ") + exception.what();
         return result;
     }
+}
+
+bool CaptureStorage::writeSessionMetadata(
+    const CaptureSessionMetadata& metadata,
+    std::string& error) const
+{
+    if (!initialized_) {
+        error = "Capture storage is not initialized.";
+        return false;
+    }
+    if (!metadata.pattern.valid()) {
+        error = "Cannot record an invalid calibration pattern configuration.";
+        return false;
+    }
+
+    const std::filesystem::path target = root_ / "session.yml";
+    const std::filesystem::path temporary = root_ / "session.tmp.yml";
+    removeFileQuietly(temporary);
+
+    try {
+        cv::FileStorage storage(
+            temporary.string(),
+            cv::FileStorage::WRITE | cv::FileStorage::FORMAT_YAML);
+        if (!storage.isOpened()) {
+            error = "Could not open temporary acquisition session metadata file.";
+            return false;
+        }
+        storage << "format_version" << 1;
+        storage << "session_kind" << "object_acquisition";
+        storage << "updated_at_utc" << utcTimestamp(std::chrono::system_clock::now());
+        storage << "left_profile_id" << metadata.leftProfileId;
+        storage << "right_profile_id" << metadata.rightProfileId;
+        storage << "stereo_calibration_status" << metadata.stereoCalibrationStatus;
+        writeCameraIdentityYaml(storage, "left_camera", metadata.leftCamera);
+        writeCameraIdentityYaml(storage, "right_camera", metadata.rightCamera);
+        writeCaptureConfigurationYaml(storage, "left_capture", metadata.leftCapture);
+        writeCaptureConfigurationYaml(storage, "right_capture", metadata.rightCapture);
+        writePatternYaml(storage, metadata.pattern);
+        writeRigConfigurationYaml(storage, "rig", metadata.rig);
+        storage.release();
+    } catch (const cv::Exception& exception) {
+        removeFileQuietly(temporary);
+        error = std::string("Could not serialize acquisition session metadata: ") + exception.what();
+        return false;
+    }
+
+    std::error_code sizeError;
+    const std::uintmax_t size = std::filesystem::file_size(temporary, sizeError);
+    if (sizeError || size == 0) {
+        removeFileQuietly(temporary);
+        error = "Temporary acquisition session metadata file was not written correctly.";
+        return false;
+    }
+
+    std::error_code renameError;
+    std::filesystem::rename(temporary, target, renameError);
+    if (renameError) {
+        removeFileQuietly(temporary);
+        error = "Could not update acquisition session metadata: " + renameError.message();
+        return false;
+    }
+    return true;
 }
 
 std::string CaptureStorage::formatId(std::uint32_t id)

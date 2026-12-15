@@ -4,6 +4,9 @@ Esta guía explica **qué hace el proyecto hoy**, **qué hace cada archivo**, **
 las cámaras paso a paso** y **qué falta / qué mejorar** para cumplir la rúbrica del
 trabajo final (informe + repositorio + demo en vivo).
 
+> Revisión de código y correcciones: [REVISION_CODIGO.md](REVISION_CODIGO.md).
+> Instalación en Mac: [INSTALACION_MAC.md](INSTALACION_MAC.md).
+
 > Resumen en una línea: hoy el programa **captura pares de imágenes con dos cámaras
 > USB y calibra cada cámara por separado** (intrínsecos). **Todavía NO genera
 > profundidad, nube de puntos ni modelo 3D.** Eso es lo que falta para la demo.
@@ -224,7 +227,7 @@ Define 2 ejecutables:
 
 ### `vcpkg.json`
 Dependencias. OpenCV se pide con `calib3d`, `dshow`, `msmf`, `jpeg`, `png`, etc.
-⚠️ `dshow` y `msmf` son solo de Windows.
+`dshow` y `msmf` son solo de Windows (en esta rama están marcadas con `"platform": "windows"`).
 
 ---
 
@@ -261,18 +264,9 @@ ctest --test-dir build -C Release      # pruebas
 
 La primera vez OpenCV tarda 15–40 min en compilar.
 
-### En macOS (no soportado oficialmente)
-El código tiene un *fallback* para otros sistemas (prueba índices de cámara con
-`CAP_ANY` → AVFoundation), pero `vcpkg.json` pide `dshow`/`msmf` que solo existen en
-Windows, así que vcpkg probablemente falle. Opción para probar en Mac:
-
-```bash
-brew install opencv glfw cmake
-# quitar "dshow" y "msmf" de vcpkg.json o instalar glad/imgui con vcpkg sin esas features
-```
-
-Y dar permiso de cámara a la Terminal (Ajustes → Privacidad → Cámara). Para la demo,
-**usar la PC con Windows** es lo más seguro.
+### En macOS
+Ya funciona en esta rama: ver **[INSTALACION_MAC.md](INSTALACION_MAC.md)** (vcpkg,
+compilación, permiso de cámara y diferencias de las cámaras en Mac).
 
 ---
 
@@ -450,7 +444,6 @@ El README actual solo tiene requisitos, compilación y ejecución. Le **falta**:
 |--------|---------|
 | Mover la captura a un hilo propio | Hoy `grab/retrieve` corre en el hilo de la UI; a 1080p puede congelar la interfaz. |
 | Desactivar autofoco/autoexposición (`CAP_PROP_AUTOFOCUS=0`, `CAP_PROP_FOCUS`, `CAP_PROP_AUTO_EXPOSURE`) | El autofoco invalida la calibración. |
-| Soporte multiplataforma en `vcpkg.json` (`"platform": "windows"` en features dshow/msmf) | Poder compilar en Mac/Linux. |
 | Partir `Application.cpp` (2660 líneas) y `CapturePanel.cpp` (2780) | Ej. `CalibrationController`, `CalibrationTab`, `CaptureTab`. Más fácil de explicar en la presentación. |
 | Detectar tablero con `findChessboardCornersSB` | Más robusto y preciso que el clásico. |
 | Botón "Auto-capture" cuando el tablero esté quieto y detectado | Calibrar más rápido. |

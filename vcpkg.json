@@ -1,7 +1,7 @@
 {
   "name": "stereo-scanner",
   "version-string": "1.0.0",
-  "description": "Passive stereo camera capture application with Dear ImGui, OpenGL 3.3 and OpenCV.",
+  "description": "Passive stereo scanner (capture, calibration) with Dear ImGui, OpenGL 3.3 and OpenCV. Windows and macOS.",
   "dependencies": [
     "glfw3",
     {
@@ -22,11 +22,17 @@
       "default-features": false,
       "features": [
         "calib3d",
-        "dshow",
+        {
+          "name": "dshow",
+          "platform": "windows"
+        },
         "fs",
         "intrinsics",
         "jpeg",
-        "msmf",
+        {
+          "name": "msmf",
+          "platform": "windows"
+        },
         "png",
         "thread"
       ]

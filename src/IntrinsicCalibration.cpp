@@ -480,8 +480,10 @@ IntrinsicCalibrationResult IntrinsicCalibration::calibrateIntrinsics(
             "Implausible principal point: cx/cy lie far outside the image.");
     }
     double maxDistortion = 0.0;
-    for (int i = 0; i < distortionCoefficients.total(); ++i) {
-        maxDistortion = std::max(maxDistortion, std::abs(distortionCoefficients.at<double>(0, i)));
+    // Linear indexing works for both 1xN and Nx1 coefficient vectors.
+    const int coefficientCount = static_cast<int>(distortionCoefficients.total());
+    for (int i = 0; i < coefficientCount; ++i) {
+        maxDistortion = std::max(maxDistortion, std::abs(distortionCoefficients.at<double>(i)));
     }
     if (maxDistortion > 10.0) {
         plausible = false;

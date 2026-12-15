@@ -12,7 +12,12 @@ struct CameraRequest {
     int width = 1920;
     int height = 1080;
     double fps = 30.0;
+#ifdef _WIN32
     bool requestMjpeg = true;
+#else
+    // AVFoundation/V4L2 negotiate the pixel format themselves; FOURCC requests are ignored.
+    bool requestMjpeg = false;
+#endif
 };
 
 struct CameraStatus {
@@ -62,6 +67,10 @@ public:
     // hardware path, then checks each entry by opening it and reading one frame.
     // Present devices that cannot be opened are still returned with available == false.
     static std::vector<DeviceInfo> enumerateDevices();
+
+    // Human-readable name of the capture API used on this platform
+    // ("DirectShow" on Windows, "AVFoundation" on macOS, "V4L2" on Linux).
+    static const char* platformBackendName();
 
     // Compatibility helper: enumerates devices and filters by DirectShow index.
     static std::vector<DeviceInfo> probeDevices(int firstIndex, int lastIndex);

@@ -1,4 +1,5 @@
 #include "CaptureStorage.hpp"
+#include "StorageUtils.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -15,6 +16,11 @@
 #include <opencv2/imgcodecs.hpp>
 
 namespace {
+
+using storage_utils::utcTimestamp;
+using storage_utils::removeFileQuietly;
+using storage_utils::writeBytes;
+using storage_utils::numericStem;
 
 constexpr const char* kMetadataHeader =
     "capture_id,captured_at_utc,captured_at_unix_ms,left_path,right_path,"
@@ -75,21 +81,6 @@ std::vector<std::string> parseCsvLine(const std::string& line)
     return fields;
 }
 
-std::string utcTimestamp(std::chrono::system_clock::time_point timePoint)
-{
-    const std::time_t rawTime = std::chrono::system_clock::to_time_t(timePoint);
-    std::tm utc{};
-#ifdef _WIN32
-    gmtime_s(&utc, &rawTime);
-#else
-    gmtime_r(&rawTime, &utc);
-#endif
-
-    char buffer[32] = {};
-    std::strftime(buffer, sizeof(buffer), "%Y-%m-%dT%H:%M:%SZ", &utc);
-    return std::string(buffer);
-}
-
 std::int64_t unixMilliseconds(std::chrono::system_clock::time_point timePoint)
 {
     return std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -104,24 +95,6 @@ std::string formatDouble(double value, int precision)
     return stream.str();
 }
 
-bool parseId(const std::string& text, std::uint32_t& id)
-{
-    if (text.empty()) {
-        return false;
-    }
-
-    try {
-        const unsigned long value = std::stoul(text);
-        if (value > std::numeric_limits<std::uint32_t>::max()) {
-            return false;
-        }
-        id = static_cast<std::uint32_t>(value);
-        return true;
-    } catch (const std::exception&) {
-        return false;
-    }
-}
-
 bool isPngPath(const std::filesystem::path& path)
 {
     std::string extension = path.extension().string();
@@ -129,36 +102,6 @@ bool isPngPath(const std::filesystem::path& path)
         return static_cast<char>(std::tolower(c));
     });
     return extension == ".png";
-}
-
-bool numericStem(const std::filesystem::path& path, std::uint32_t& id)
-{
-    const std::string stem = path.stem().string();
-    if (stem.empty() ||
-        !std::all_of(stem.begin(), stem.end(), [](unsigned char c) { return std::isdigit(c) != 0; })) {
-        return false;
-    }
-    return parseId(stem, id);
-}
-
-void removeFileQuietly(const std::filesystem::path& path)
-{
-    std::error_code error;
-    std::filesystem::remove(path, error);
-}
-
-bool writeBytes(const std::filesystem::path& path, const std::vector<unsigned char>& bytes)
-{
-    std::ofstream output(path, std::ios::binary | std::ios::trunc);
-    if (!output) {
-        return false;
-    }
-
-    output.write(
-        reinterpret_cast<const char*>(bytes.data()),
-        static_cast<std::streamsize>(bytes.size()));
-    output.close();
-    return static_cast<bool>(output);
 }
 
 std::string trimCarriageReturn(std::string line)

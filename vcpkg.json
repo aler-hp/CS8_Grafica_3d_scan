@@ -1,0 +1,35 @@
+{
+  "name": "stereo-scanner",
+  "version-string": "1.0.0",
+  "description": "Passive stereo camera capture application with Dear ImGui, OpenGL 3.3 and OpenCV.",
+  "dependencies": [
+    "glfw3",
+    {
+      "name": "glad",
+      "features": [
+        "gl-api-33"
+      ]
+    },
+    {
+      "name": "imgui",
+      "features": [
+        "glfw-binding",
+        "opengl3-binding"
+      ]
+    },
+    {
+      "name": "opencv4",
+      "default-features": false,
+      "features": [
+        "calib3d",
+        "dshow",
+        "fs",
+        "intrinsics",
+        "jpeg",
+        "msmf",
+        "png",
+        "thread"
+      ]
+    }
+  ]
+}

@@ -291,6 +291,10 @@ bool Application::initialize()
     glfwWindowHint(GLFW_CONTEXT_VERSION_MAJOR, 3);
     glfwWindowHint(GLFW_CONTEXT_VERSION_MINOR, 3);
     glfwWindowHint(GLFW_OPENGL_PROFILE, GLFW_OPENGL_CORE_PROFILE);
+#ifdef __APPLE__
+    // macOS only provides 3.2+ core contexts when forward compatibility is requested.
+    glfwWindowHint(GLFW_OPENGL_FORWARD_COMPAT, GLFW_TRUE);
+#endif
     glfwWindowHint(GLFW_DOUBLEBUFFER, GLFW_TRUE);
     glfwWindowHint(GLFW_DEPTH_BITS, 0);
     glfwWindowHint(GLFW_STENCIL_BITS, 0);
@@ -357,7 +361,7 @@ bool Application::initialize()
     }
     imguiOpenGlBackendInitialized_ = true;
 
-    // Enumerate DirectShow devices before showing the window so the camera
+    // Enumerate cameras before showing the window so the camera
     // selectors are already populated on the first frame.
     scanCameras();
 
@@ -840,20 +844,28 @@ void Application::startCapture()
         return;
     }
 
-    if (calibrationSource_ == CalibrationSourceKind::Live) {
-        ++calibrationGeneration_;
-        offlineDetectionNeeded_ = false;
-        calibrationDisplay_ = CalibrationDisplayState{};
-        calibrationCapturedAt_ = {};
-        calibrationLeftTexture_.release();
-        calibrationRightTexture_.release();
-        calibrationPreviewUndistorted_ = false;
-        previewTexturesLeftProfileId_.clear();
-        previewTexturesRightProfileId_.clear();
-    }
+    resetLiveCalibrationDisplay();
 
     panel_.log(LogLevel::Success, "Capture started.");
     writeCaptureSessionMetadata();
+}
+
+void Application::resetLiveCalibrationDisplay()
+{
+    // Starting or stopping the cameras makes any live calibration snapshot and
+    // pending detection obsolete. Offline and stored-sample views are kept.
+    if (calibrationSource_ != CalibrationSourceKind::Live) {
+        return;
+    }
+    ++calibrationGeneration_;
+    offlineDetectionNeeded_ = false;
+    calibrationDisplay_ = CalibrationDisplayState{};
+    calibrationCapturedAt_ = {};
+    calibrationLeftTexture_.release();
+    calibrationRightTexture_.release();
+    calibrationPreviewUndistorted_ = false;
+    previewTexturesLeftProfileId_.clear();
+    previewTexturesRightProfileId_.clear();
 }
 
 void Application::stopCapture()
@@ -865,17 +877,7 @@ void Application::stopCapture()
     leftTexture_.release();
     rightTexture_.release();
 
-    if (calibrationSource_ == CalibrationSourceKind::Live) {
-        ++calibrationGeneration_;
-        offlineDetectionNeeded_ = false;
-        calibrationDisplay_ = CalibrationDisplayState{};
-        calibrationCapturedAt_ = {};
-        calibrationLeftTexture_.release();
-        calibrationRightTexture_.release();
-        calibrationPreviewUndistorted_ = false;
-        previewTexturesLeftProfileId_.clear();
-        previewTexturesRightProfileId_.clear();
-    }
+    resetLiveCalibrationDisplay();
 
     consecutiveFailures_ = 0;
     lastSuccessfulFrameTime_ = 0.0;
@@ -887,14 +889,22 @@ void Application::stopCapture()
 
 void Application::scanCameras()
 {
-    panel_.log(LogLevel::Info, "Scanning DirectShow cameras and checking availability...");
+    panel_.log(
+        LogLevel::Info,
+        std::string("Scanning ") + StereoCapture::platformBackendName() +
+            " cameras and checking availability...");
     std::vector<DeviceInfo> devices = StereoCapture::enumerateDevices();
     panel_.setDetectedDevices(devices);
 
     if (devices.empty()) {
         panel_.log(
             LogLevel::Warning,
-            "No DirectShow cameras responded. Check connections, drivers and camera privacy settings.");
+            std::string("No ") + StereoCapture::platformBackendName() +
+                " cameras responded. Check connections, drivers and camera privacy settings"
+#ifdef __APPLE__
+                " (System Settings > Privacy & Security > Camera must allow the terminal or app)"
+#endif
+                ".");
         return;
     }
 

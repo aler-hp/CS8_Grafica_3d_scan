@@ -1,4 +1,5 @@
 #include "CameraProfiles.hpp"
+#include "StorageUtils.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -13,27 +14,14 @@
 
 namespace {
 
+using storage_utils::utcTimestamp;
+using storage_utils::removeFileQuietly;
+using storage_utils::readCameraIdentity;
+using storage_utils::writeCameraIdentity;
+using storage_utils::readCaptureConfiguration;
+using storage_utils::writeCaptureConfiguration;
+
 constexpr int kProfileFormatVersion = 1;
-
-std::string utcTimestamp(std::chrono::system_clock::time_point timePoint)
-{
-    const std::time_t rawTime = std::chrono::system_clock::to_time_t(timePoint);
-    std::tm utc{};
-#ifdef _WIN32
-    gmtime_s(&utc, &rawTime);
-#else
-    gmtime_r(&rawTime, &utc);
-#endif
-    char buffer[32] = {};
-    std::strftime(buffer, sizeof(buffer), "%Y-%m-%dT%H:%M:%SZ", &utc);
-    return std::string(buffer);
-}
-
-void removeFileQuietly(const std::filesystem::path& path)
-{
-    std::error_code error;
-    std::filesystem::remove(path, error);
-}
 
 bool isValidProfileId(const std::string& id)
 {
@@ -129,72 +117,6 @@ ProfileValidationStatus parseValidationStatus(const std::string& text)
         return ProfileValidationStatus::Invalidated;
     }
     return ProfileValidationStatus::Unvalidated;
-}
-
-void readCameraIdentity(const cv::FileNode& node, CameraIdentity& identity)
-{
-    if (node.empty() || !node.isMap()) {
-        return;
-    }
-    if (!node["device_id"].empty()) {
-        node["device_id"] >> identity.deviceId;
-    }
-    if (!node["name"].empty()) {
-        node["name"] >> identity.name;
-    }
-    if (!node["short_id"].empty()) {
-        node["short_id"] >> identity.shortId;
-    }
-    if (!node["device_index"].empty()) {
-        node["device_index"] >> identity.deviceIndex;
-    }
-    if (!node["backend"].empty()) {
-        node["backend"] >> identity.backend;
-    }
-}
-
-void writeCameraIdentity(cv::FileStorage& storage, const char* name, const CameraIdentity& identity)
-{
-    storage << name << "{";
-    storage << "device_id" << identity.deviceId;
-    storage << "name" << identity.name;
-    storage << "short_id" << identity.shortId;
-    storage << "device_index" << identity.deviceIndex;
-    storage << "backend" << identity.backend;
-    storage << "}";
-}
-
-void readCaptureConfiguration(const cv::FileNode& node, CaptureConfiguration& capture)
-{
-    if (node.empty() || !node.isMap()) {
-        return;
-    }
-    if (!node["width"].empty()) {
-        node["width"] >> capture.width;
-    }
-    if (!node["height"].empty()) {
-        node["height"] >> capture.height;
-    }
-    if (!node["fps"].empty()) {
-        node["fps"] >> capture.fps;
-    }
-    if (!node["fourcc"].empty()) {
-        node["fourcc"] >> capture.fourcc;
-    }
-    if (!node["backend"].empty()) {
-        node["backend"] >> capture.backend;
-    }
-}
-
-void writeCaptureConfiguration(cv::FileStorage& storage, const char* name, const CaptureConfiguration& capture)
-{
-    storage << name << "{";
-    storage << "width" << capture.width;
-    storage << "height" << capture.height;
-    storage << "fps" << capture.fps;
-    storage << "fourcc" << capture.fourcc;
-    storage << "backend" << capture.backend;
-    storage << "}";
 }
 
 std::vector<std::uint32_t> readIdSequence(const cv::FileNode& node)

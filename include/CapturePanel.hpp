@@ -238,7 +238,7 @@ private:
     int rightSlot_ = -1;
     int resolutionIndex_ = 0;
     int fpsIndex_ = 0;
-    bool requestMjpeg_ = true;
+    bool requestMjpeg_ = CameraRequest{}.requestMjpeg;
     bool scanned_ = false;
     std::filesystem::path dataRoot_ = "data/captures";
 

@@ -67,6 +67,7 @@ private:
     void handlePanelActions(const PanelActions& actions);
     void startCapture();
     void stopCapture();
+    void resetLiveCalibrationDisplay();
     void scanCameras();
     void updateCapture(bool captureRequested);
     void saveCurrentPair();

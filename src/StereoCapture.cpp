@@ -31,6 +31,8 @@ std::string toLowerCopy(std::string text)
     return text;
 }
 
+#ifdef _WIN32
+// Device-path helpers are only needed for DirectShow enumeration.
 std::string toUpperCopy(std::string text)
 {
     std::transform(text.begin(), text.end(), text.begin(), [](unsigned char c) {
@@ -102,6 +104,7 @@ std::string shortDeviceId(const std::string& path)
     }
     return token;
 }
+#endif // _WIN32
 
 #ifdef _WIN32
 struct DirectShowDeviceDescriptor {
@@ -304,6 +307,17 @@ std::string acquisitionFailureMessage(bool leftGrab, bool rightGrab, bool leftRe
 }
 
 } // namespace
+
+const char* StereoCapture::platformBackendName()
+{
+#if defined(_WIN32)
+    return "DirectShow";
+#elif defined(__APPLE__)
+    return "AVFoundation";
+#else
+    return "V4L2";
+#endif
+}
 
 StereoCapture::~StereoCapture()
 {

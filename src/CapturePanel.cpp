@@ -215,11 +215,12 @@ std::string formatDistortionText(const cv::Mat& distortion)
     }
     std::ostringstream stream;
     stream << std::fixed << std::setprecision(6);
-    for (int i = 0; i < distortion.total(); ++i) {
+    const int coefficientCount = static_cast<int>(distortion.total());
+    for (int i = 0; i < coefficientCount; ++i) {
         if (i != 0) {
             stream << ", ";
         }
-        stream << distortion.at<double>(0, i);
+        stream << distortion.at<double>(i);
     }
     return stream.str();
 }
@@ -814,15 +815,16 @@ void CapturePanel::drawSidebar(const PanelContext& context, PanelActions& action
     } else if (scanned_) {
         const std::size_t count = detectedDevices_.size();
         if (count == 0) {
-            ImGui::TextWrapped("DirectShow reported no cameras.");
+            ImGui::TextWrapped("%s reported no cameras.", StereoCapture::platformBackendName());
         } else {
             ImGui::TextDisabled(
-                "%zu %s detected via DirectShow.",
+                "%zu %s detected via %s.",
                 count,
-                count == 1 ? "camera" : "cameras");
+                count == 1 ? "camera" : "cameras",
+                StereoCapture::platformBackendName());
         }
     } else {
-        ImGui::TextWrapped("Detects DirectShow devices and verifies availability.");
+        ImGui::TextWrapped("Detects %s devices and verifies availability.", StereoCapture::platformBackendName());
     }
 
     ImGui::SeparatorText("Capture settings");
@@ -1468,7 +1470,7 @@ void CapturePanel::drawProfileSection(const PanelContext& context, PanelActions&
         "Confirm camera identity, resolution, focus and optical setup match selected profiles",
         &configurationConfirmed_);
     ImGui::TextWrapped(
-        "Required because DirectShow/OpenCV cannot verify focus or optical changes. "
+        "Required because the camera driver/OpenCV cannot verify focus or optical changes. "
         "Device indices alone are never treated as persistent hardware identifiers.");
 }
 

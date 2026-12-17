@@ -17,3 +17,8 @@ agents.md
 AGENTS.md
 roadmap.md
 readme-internal.md
+
+# Entorno Python y resultados de reconstrucción
+.venv/
+output/
+*.zip

@@ -1,0 +1,774 @@
+\documentclass[11pt,a4paper]{article}
+
+% ==================================================================
+% Paquetes
+% ==================================================================
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage[spanish,es-tabla,es-nodecimaldot]{babel}
+\usepackage{lmodern}
+\usepackage[margin=2.5cm]{geometry}
+\usepackage{amsmath,amssymb}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{tabularx}
+\usepackage{array}
+\usepackage{float}
+\usepackage{subcaption}
+\usepackage{xcolor}
+\usepackage{enumitem}
+\usepackage[most]{tcolorbox}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning,shapes.geometric}
+\usepackage[hidelinks]{hyperref}
+
+\graphicspath{{figuras/}}
+\newcommand{\grado}{\ensuremath{^\circ}}
+
+% Inserta la imagen si existe; si no, dibuja un recuadro con el nombre
+\newcommand{\figura}[2][0.9\linewidth]{%
+  \IfFileExists{figuras/#2}{\includegraphics[width=#1]{#2}}{%
+    \fbox{\parbox[c][4cm][c]{#1}{\centering\small\ttfamily Falta: \detokenize{#2}}}}}
+
+% Recuadro de resumen al inicio de cada apartado
+\definecolor{acento}{RGB}{190,30,100}
+\newtcolorbox{simple}{colback=acento!5,colframe=acento!70,
+  boxrule=0.6pt,arc=2pt,left=6pt,right=6pt,top=4pt,bottom=4pt,
+  fonttitle=\bfseries\small,title=En pocas palabras}
+
+\setlist{itemsep=2pt,topsep=4pt}
+\renewcommand{\arraystretch}{1.2}
+
+% ==================================================================
+% Portada
+% ==================================================================
+\title{\textbf{Stereo Scanner}\\[0.4em]
+  \large Escáner 3D con dos cámaras y base giratoria\\[0.2em]
+  \normalsize Computación Gráfica --- Informe técnico del proyecto final}
+\author{
+  Sophia Alejandra Esteba Feria \and
+  Alexander Huayhua \and
+  Erika Ticona Pereyra
+}
+\date{Diciembre de 2026}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+\noindent
+Construimos un escáner 3D de bajo costo con \textbf{dos cámaras USB} y una
+\textbf{base giratoria}. El objeto se fotografía desde 12 ángulos y, a partir de esas
+fotos, el sistema genera una \textbf{nube de puntos} y un \textbf{modelo 3D cerrado
+con color}.
+
+Usamos dos ideas complementarias. Con la \emph{visión estéreo}, que imita a los dos
+ojos humanos, medimos a qué distancia está cada punto. Con las \emph{siluetas}
+recortamos el contorno del objeto en cada foto para obtener su forma completa. Cada
+técnica falla donde la otra funciona, así que las combinamos.
+
+El objeto de prueba es una figura de un oso de
+100\,$\times$\,67\,$\times$\,113\,mm. Logramos una coincidencia del 96\,\% entre el
+modelo y las siluetas reales, y una nube de unos 39\,000 puntos medidos que queda a
+2.3\,mm (mediana) de la superficie del modelo.
+\end{abstract}
+
+\tableofcontents
+
+% ==================================================================
+\section{Título del proyecto}
+% ==================================================================
+\textbf{Stereo Scanner}: escáner 3D por visión estéreo y siluetas sobre base giratoria.
+
+\begin{itemize}
+  \item \textbf{Repositorio:} \url{https://github.com/aler-hp/CS8_Grafica_3d_scan}
+  \item \textbf{Resultado:} nube de puntos (\texttt{stereo\_merged.ply}) y malla 3D
+        con color (\texttt{mesh.ply}).
+\end{itemize}
+
+% ==================================================================
+\section{Integrantes}
+% ==================================================================
+\begin{itemize}
+  \item Sophia Alejandra Esteba Feria
+  \item Alexander Huayhua
+  \item Erika Ticona Pereyra
+\end{itemize}
+
+% ==================================================================
+\section{Metodología de implementación}
+% ==================================================================
+
+La Figura~\ref{fig:pipeline} resume el proceso completo, y los apartados siguientes
+explican cada paso en el orden en que se ejecuta.
+
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}[
+  node distance=0.55cm and 0.6cm,
+  paso/.style={rectangle, rounded corners=3pt, draw=acento!80, fill=acento!8,
+               minimum width=3.6cm, minimum height=0.9cm, align=center,
+               font=\small},
+  fin/.style={paso, fill=acento!25, font=\small\bfseries},
+  flecha/.style={-{Stealth[length=2.5mm]}, thick, gray!70!black}
+]
+\node[paso] (cal)  at (0,0)      {1. Calibrar las cámaras\\{\scriptsize tablero de ajedrez}};
+\node[paso] (cap)  at (0,-1.5)   {2. Capturar 12 pares\\{\scriptsize uno cada 30\grado{}}};
+\node[paso] (est)  at (-2.6,-3.1) {3a. Estéreo: profundidad\\{\scriptsize rectificar + SGBM}};
+\node[paso] (sil)  at (2.6,-3.1)  {3b. Siluetas\\{\scriptsize recorte por color}};
+\node[paso] (nub)  at (-2.6,-4.6) {4a. Nube 3D por vista};
+\node[paso] (hull) at (2.6,-4.6)  {4b. Visual hull\\{\scriptsize + ajuste de poses}};
+\node[paso] (anc)  at (0,-6.2)   {5. Anclaje de profundidad\\{\scriptsize el estéreo corrige la escala}};
+\node[fin]  (outn) at (-2.6,-7.8) {Nube de puntos unida};
+\node[fin]  (outm) at (2.6,-7.8)  {Malla 3D con color};
+
+\draw[flecha] (cal) -- (cap);
+\draw[flecha] (cap) -- (est);
+\draw[flecha] (cap) -- (sil);
+\draw[flecha] (est) -- (nub);
+\draw[flecha] (sil) -- (hull);
+\draw[flecha] (nub) -- (anc);
+\draw[flecha] (hull) -- (anc);
+\draw[flecha] (anc) -- (outn);
+\draw[flecha] (anc) -- (outm);
+\end{tikzpicture}
+\caption{Pipeline del escáner. Hay dos ramas, una de estéreo y otra de siluetas, que se unen en el anclaje
+de profundidad.}
+\label{fig:pipeline}
+\end{figure}
+
+% ------------------------------------------------------------------
+\subsection{Técnica de escaneo 3D utilizada}
+\begin{simple}
+Es una técnica \emph{pasiva}: no proyecta láser ni luz estructurada, solo toma fotos.
+Combina \textbf{visión estéreo}, que da la profundidad, con \textbf{reconstrucción por
+siluetas} (\emph{visual hull}), que da la forma completa.
+\end{simple}
+
+\paragraph{Visión estéreo.} Cuando miramos un objeto con un ojo y luego con el otro,
+parece desplazarse: cuanto más cerca está, más se mueve. Dos cámaras separadas una
+distancia $B$ (\emph{baseline}) aprovechan ese mismo efecto. Si un punto aparece en
+la columna $x_{izq}$ de la imagen izquierda y en $x_{der}$ de la derecha, la
+diferencia $d = x_{izq}-x_{der}$ se llama \textbf{disparidad}, y la profundidad es
+\begin{equation}
+  Z = \frac{f\,B}{d},
+  \label{eq:z}
+\end{equation}
+donde $f$ es la distancia focal en píxeles. A mayor disparidad, menor distancia.
+\textbf{Limitación:} para calcular $d$ hay que encontrar el \emph{mismo} punto en las
+dos fotos, lo que es imposible en una superficie lisa de un solo color.
+
+\paragraph{Reconstrucción por siluetas (visual hull).} En cada foto recortamos la
+silueta del objeto. Desde la cámara, esa silueta forma un \emph{cono} en el espacio,
+y el objeto tiene que estar dentro de él. Al intersectar los conos de las 12 vistas
+queda un volumen con la forma del objeto~\cite{laurentini}, como cuando se talla un
+bloque mirándolo desde varios lados. \textbf{Limitación:} las siluetas no indican con
+precisión a qué distancia está el objeto ni recuperan huecos o concavidades.
+
+\paragraph{Por qué las combinamos.}
+\begin{center}
+\begin{tabular}{lcc}
+\toprule
+ & \textbf{Estéreo} & \textbf{Siluetas} \\
+\midrule
+Forma completa (360\grado{}) & No & Sí \\
+Funciona sin textura & No & Sí \\
+Profundidad y escala exactas & Sí & No \\
+Recupera concavidades & Sí & No \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+% ------------------------------------------------------------------
+\subsection{Hardware empleado}
+\begin{simple}
+Dos cámaras USB fijas sobre un soporte metálico unido por un brazo a una base
+giratoria, una laptop y patrones impresos para calibrar.
+\end{simple}
+
+\begin{itemize}
+  \item \textbf{Dos cámaras USB 1080p} (Xiaomi IMILAB CMSXJ22A), montadas una junto a
+        la otra en el cabezal del soporte. La calibración da una separación (baseline) de
+        67.3\,mm.
+  \item \textbf{Soporte con base giratoria}: un brazo metálico une el cabezal de las
+        cámaras con la plataforma, así que la distancia y el ángulo entre ambas no
+        cambian entre tomas. La plataforma tiene marcas que sirven como textura de
+        referencia.
+  \item \textbf{Guía de ángulos} dibujada con transportador, con líneas cada 30\grado{},
+        para girar el objeto en pasos regulares.
+  \item \textbf{Patrones de calibración} impresos: un tablero de ajedrez de
+        $10\times7$ cuadros ($9\times6$ esquinas interiores) con cuadros de
+        22.4\,mm medidos con regla, pegado sobre cartón rígido, y un patrón de
+        círculos.
+  \item \textbf{Laptop} (macOS; el software también funciona en Windows 10/11).
+\end{itemize}
+
+\begin{figure}[H]
+\centering
+\begin{subfigure}{0.49\linewidth}\centering
+  \figura[\linewidth]{montaje_1.png}
+  \caption{Vista general del montaje.}
+\end{subfigure}\hfill
+\begin{subfigure}{0.49\linewidth}\centering
+  \figura[\linewidth]{montaje_2.png}
+  \caption{Cámaras, brazo y base giratoria.}
+\end{subfigure}
+\caption{Hardware del escáner: las dos cámaras USB en el cabezal, el brazo metálico y la
+base giratoria con el objeto.}
+\label{fig:montaje}
+\end{figure}
+
+\begin{figure}[H]
+\centering
+\figura[0.45\linewidth]{patrones_calibracion.png}
+\caption{Material auxiliar: guía de ángulos cada 30\grado{} (arriba), patrón de círculos y
+tablero de ajedrez (abajo). El oso es el objeto escaneado.}
+\label{fig:patrones}
+\end{figure}
+
+% ------------------------------------------------------------------
+\subsection{Software y librerías utilizadas}
+\begin{simple}
+Una aplicación en C++ para capturar las fotos y scripts en Python para reconstruir
+el modelo 3D.
+\end{simple}
+
+\begin{table}[H]
+\centering
+\begin{tabularx}{\linewidth}{>{\raggedright}p{4.3cm}X}
+\toprule
+\textbf{Herramienta} & \textbf{Para qué la usamos} \\
+\midrule
+C++17, CMake, vcpkg & Aplicación de captura \texttt{StereoScanner} \\
+OpenCV~\cite{opencv} & Leer las dos cámaras, calibrar, rectificar y calcular la disparidad (SGBM, WLS) \\
+Dear ImGui, GLFW, GLAD, OpenGL 3.3 & Interfaz gráfica y vista previa en vivo de las dos cámaras \\
+Python 3 + \texttt{opencv-contrib-python} & Calibración estéreo y profundidad en los scripts \\
+NumPy, SciPy & Cálculo numérico, búsqueda de vecinos (KD-tree), campos de distancia \\
+Open3D~\cite{open3d} & Nubes de puntos, detección de planos (RANSAC), limpieza y visualización \\
+scikit-image~\cite{skimage} & \emph{Marching cubes}, que convierte el volumen de vóxeles en malla \\
+\bottomrule
+\end{tabularx}
+\caption{Software y librerías.}
+\end{table}
+
+\begin{table}[H]
+\centering
+\begin{tabularx}{\linewidth}{>{\ttfamily}lX}
+\toprule
+\textrm{\textbf{Script (\texttt{tools/})}} & \textbf{Función} \\
+\midrule
+stereo\_calibrate.py & Calcula la calibración estéreo a partir de las fotos del tablero \\
+reconstruct.py & Rectifica cada par, calcula la disparidad y guarda una nube \texttt{.ply} por vista \\
+visual\_hull.py & Siluetas, ajuste de poses, anclaje de profundidad, malla y nube unida \\
+fuse.py, fuse\_turntable.py & Intentos previos de unir nubes con ICP (ver \S\ref{sec:dificultades}) \\
+\bottomrule
+\end{tabularx}
+\caption{Scripts del pipeline de reconstrucción.}
+\end{table}
+
+% ------------------------------------------------------------------
+\subsection{Proceso de captura}
+\begin{simple}
+Se toman 12 pares de fotos (izquierda y derecha) mientras el objeto gira 30\grado{} entre
+toma y toma.
+\end{simple}
+
+\begin{enumerate}
+  \item Se abre \texttt{StereoScanner} y se asignan las cámaras izquierda y derecha.
+        Truco: el objeto aparece más a la derecha en la imagen de la cámara izquierda.
+  \item Se toma una \textbf{sesión de calibración} solo con el tablero, en
+        distintas posiciones e inclinaciones.
+  \item Se coloca el objeto en la base y se toman \textbf{12 pares}, girando 30\grado{}
+        entre cada uno (0\grado{}, 30\grado{}, \dots, 330\grado{}) con ayuda de la guía de ángulos.
+  \item La aplicación guarda cada par como PNG de $1920\times1080$ en
+        \texttt{left/} y \texttt{right/}, junto con \texttt{metadata.csv} y
+        \texttt{session.yml}.
+\end{enumerate}
+
+Las primeras pruebas mostraron que el oso, de color rosa liso, casi no tiene textura.
+Por eso le \textbf{dibujamos puntos y cruces} con marcador: así el estéreo encuentra
+puntos que emparejar entre las dos imágenes (\S\ref{sec:profundidad}).
+
+\begin{figure}[H]
+\centering
+\begin{subfigure}{0.49\linewidth}\centering
+  \figura[\linewidth]{captura_izq.png}
+  \caption{Cámara izquierda.}
+\end{subfigure}\hfill
+\begin{subfigure}{0.49\linewidth}\centering
+  \figura[\linewidth]{captura_der.png}
+  \caption{Cámara derecha.}
+\end{subfigure}
+\caption{Un par estéreo de la sesión \texttt{oso3}. Se ven el leve desplazamiento
+entre ambas vistas y los puntos de textura dibujados sobre el oso.}
+\label{fig:par}
+\end{figure}
+
+% ------------------------------------------------------------------
+\subsection{Calibración}
+\begin{simple}
+Calibrar es medir las cámaras: cuánto aumentan la imagen, cuánto la deforma la lente y
+dónde está una respecto de la otra. Sin calibración no se puede medir en milímetros.
+\end{simple}
+
+Fotografiamos el tablero (cuyas medidas conocemos) en muchas posiciones con las dos
+cámaras a la vez. Como sabemos dónde están realmente las esquinas, OpenCV calcula los
+parámetros que mejor explican lo que se ve~\cite{zhang,hartley}:
+
+\begin{enumerate}
+  \item \textbf{Intrínsecos} (\texttt{cv2.calibrateCamera}), para cada cámara:
+        \begin{equation}
+          K = \begin{pmatrix} f_x & 0 & c_x\\ 0 & f_y & c_y\\ 0 & 0 & 1\end{pmatrix},
+          \qquad D = (k_1,k_2,p_1,p_2,k_3),
+        \end{equation}
+        donde $K$ contiene la distancia focal y el centro óptico, y $D$ la distorsión de la lente.
+  \item \textbf{Extrínsecos} (\texttt{cv2.stereoCalibrate}): la rotación $R$ y la
+        traslación $T$ entre las dos cámaras. $|T|$ es el baseline.
+  \item \textbf{Rectificación} (\texttt{cv2.stereoRectify}): gira virtualmente las
+        imágenes para que un mismo punto quede en la \emph{misma fila} en ambas.
+        Así el emparejamiento se busca solo en horizontal. También entrega la matriz
+        $Q$, que convierte la disparidad en coordenadas 3D.
+\end{enumerate}
+
+\begin{table}[H]
+\centering
+\begin{tabular}{lll}
+\toprule
+\textbf{Métrica} & \textbf{Valor deseado} & \textbf{Obtenido} \\
+\midrule
+Error de reproyección (RMS) & $< 1$ px & \textbf{0.63 px} \\
+Focal izquierda / derecha & parecidas & 1457 / 1466 px \\
+Traslación $T$ & $T_x$ negativa & $[-67.3,\ 1.1,\ 1.0]$ mm \\
+Error vertical tras rectificar & 1--2 px & 0.3 px (tablero), 2--4 px (objeto) \\
+\bottomrule
+\end{tabular}
+\caption{Calidad de la calibración estéreo usada en la sesión \texttt{oso3}.}
+\end{table}
+
+\paragraph{Lecciones de la calibración.}
+\begin{itemize}
+  \item El archivo del tablero dice 25\,mm por cuadro, pero impreso mide
+        \textbf{22.4\,mm}. Con el valor equivocado, todo el modelo sale a una
+        escala incorrecta, así que hay que medir con regla.
+  \item Si una cámara se mueve, aunque sea un poco, la calibración deja de servir.
+        Lo detectamos porque el \emph{error vertical tras rectificar} subió a 62\,px,
+        y tuvimos que recalibrar.
+\end{itemize}
+
+% ------------------------------------------------------------------
+\subsection{Obtención de profundidad}
+\label{sec:profundidad}
+\begin{simple}
+Para cada píxel de la imagen izquierda se busca su pareja en la derecha. El
+desplazamiento entre ambos (disparidad) se convierte en distancia con la
+ecuación~\eqref{eq:z}.
+\end{simple}
+
+Usamos \textbf{Semi-Global Block Matching} (SGBM)~\cite{hirschmuller}. Para cada
+píxel, el algoritmo compara pequeños bloques de imagen y elige la disparidad que
+minimiza
+\begin{equation}
+  E(D) = \underbrace{\sum_p C(p, d_p)}_{\text{parecido entre bloques}}
+       + \underbrace{\sum_{q\in N_p} P_1\,[\,|d_p-d_q|=1\,]
+       + \sum_{q\in N_p} P_2\,[\,|d_p-d_q|>1\,]}_{\text{penaliza saltos entre vecinos}}.
+\end{equation}
+El primer término busca el mejor parecido y el segundo hace que la superficie sea
+suave. Parámetros usados: media resolución, bloques de 7--9 píxeles, 192 niveles de
+disparidad y unicidad de 5. Opcionalmente se aplica un filtro WLS, que suaviza la
+disparidad sin borrar los bordes.
+
+\paragraph{Problema y solución.} Con el oso liso, SGBM solo encontraba disparidad en
+los bordes (orejas y contorno); la cara y la panza quedaban vacías. Probamos a
+rellenar esos huecos por software, pero esa superficie era \emph{inventada}, no
+medida. La solución fue física: dibujar puntos sobre el oso. Con eso pasamos a
+\textbf{12\,000--16\,000 puntos medidos por vista}.
+
+\paragraph{Sensibilidad.} Derivando~\eqref{eq:z}, un error de 1\,px en la disparidad
+produce un error en profundidad de
+\begin{equation}
+  \Delta Z \approx \frac{Z^2}{f\,B} = \frac{350^2}{1400\cdot 67} \approx 1.3\text{ mm}
+  \quad\text{a 350 mm de distancia.}
+\end{equation}
+
+% ------------------------------------------------------------------
+\subsection{Generación de la nube de puntos}
+\begin{simple}
+Cada píxel con disparidad válida se convierte en un punto 3D con color. Después se
+juntan las 12 vistas en un mismo sistema de coordenadas.
+\end{simple}
+
+\begin{enumerate}
+  \item \textbf{De píxel a 3D:} \texttt{cv2.reprojectImageTo3D(disp, Q)} convierte
+        cada píxel $(u,v,d)$ en un punto $(X,Y,Z)$ y le asigna el color de la imagen.
+  \item \textbf{Recorte:} se conservan los puntos entre 250 y 900\,mm de la cámara.
+  \item \textbf{Marco de la mesa:} con RANSAC se detecta el plano de apoyo. Ese
+        plano define la dirección ``arriba'' y el origen.
+  \item \textbf{Unir las vistas:} cada nube está en coordenadas de la cámara en el
+        momento de la foto. Con la pose de cada vista $k$ (ángulo de giro
+        $\theta_k$ y centro $c_k$, calculados en \S\ref{sec:filtrado}) se lleva al
+        sistema del objeto:
+        \begin{equation}
+          X_{obj} = R_z(\theta_k)^{\top}\left(R\,X_{cam} + t - c_k\right).
+        \end{equation}
+  \item \textbf{Fusión:} se unen las 12 nubes, se submuestrean a 1\,mm y se
+        eliminan los puntos sueltos. El resultado es una nube de
+        \textbf{$\sim$39\,000 puntos}.
+\end{enumerate}
+
+\begin{figure}[H]
+\centering
+\figura[0.7\linewidth]{nube_una_vista.png}
+\caption{Nube de puntos de \emph{una sola vista}, abierta en Open3D. En la terminal
+se ve la cantidad de puntos medidos en cada una de las 12 vistas (12\,000--16\,000)
+y los parámetros: $f = 1404.4$\,px, $B = 67.3$\,mm, 192 niveles de disparidad.}
+\label{fig:una_vista}
+\end{figure}
+
+% ------------------------------------------------------------------
+\subsection{Filtrado y procesamiento adicional}
+\label{sec:filtrado}
+\begin{simple}
+Recortamos la silueta del objeto en cada foto, tallamos un bloque de vóxeles con esas
+siluetas, ajustamos el ángulo exacto de cada foto y corregimos la profundidad con el
+estéreo.
+\end{simple}
+
+\paragraph{1. Siluetas.} Separamos el oso del fondo por color (en el espacio HSV): nos
+quedamos con lo muy saturado ($S>100$) y brillante ($V>140$). El umbral de brillo
+elimina el reflejo rosa en la base, que es más oscuro. Después limpiamos la máscara
+con operaciones morfológicas, nos quedamos con la mancha más grande y rellenamos los
+huecos interiores, como las letras blancas.
+
+\begin{figure}[H]
+\centering
+\begin{subfigure}{0.24\linewidth}\centering\figura[\linewidth]{silueta_01.jpg}\caption{0\grado{}}\end{subfigure}
+\begin{subfigure}{0.24\linewidth}\centering\figura[\linewidth]{silueta_04.jpg}\caption{90\grado{}}\end{subfigure}
+\begin{subfigure}{0.24\linewidth}\centering\figura[\linewidth]{silueta_07.jpg}\caption{180\grado{}}\end{subfigure}
+\begin{subfigure}{0.24\linewidth}\centering\figura[\linewidth]{silueta_10.jpg}\caption{270\grado{}}\end{subfigure}
+\caption{Siluetas detectadas en cuatro de las 12 vistas: el objeto queda resaltado y
+el fondo, oscurecido.}
+\label{fig:siluetas}
+\end{figure}
+
+\paragraph{2. Tallado de vóxeles (visual hull).} Partimos de un bloque de
+$110\times110\times180$\,mm dividido en cubitos (vóxeles) de 1.5\,mm. Cada vóxel se
+proyecta en las 12 fotos, y si cae fuera de la silueta en \emph{alguna} de ellas, se
+elimina:
+\begin{equation}
+  X_{mesa} = R_z(\theta_k)\,X_{obj} + c_k,\qquad
+  X_{cam} = R^{\top}(X_{mesa}-t),\qquad
+  (u,v) = \text{proyectar}(P_1\,X_{cam}).
+\end{equation}
+
+\paragraph{3. Ajuste de poses.} Como la base se gira a mano, los ángulos no son
+exactamente 30\grado{}. Los ajustamos maximizando el \textbf{IoU}
+(\emph{Intersection over Union}), que mide cuánto se parecen la proyección del modelo
+y la silueta real (1 = idénticas):
+\begin{equation}
+  \mathrm{IoU} = \frac{|\text{proyección}\cap\text{silueta}|}{|\text{proyección}\cup\text{silueta}|}.
+\end{equation}
+La búsqueda va de grueso a fino (pasos de 8\grado{}$\to$4\grado{}$\to$2\grado{} y de
+6$\to$3$\to$1.5\,mm). Además, como el objeto gira alrededor de un eje fijo, su centro
+en cada vista cumple $c_k = a + R_z(\theta_k)\,o$. Eso reduce los parámetros a
+estimar de 36 a 15 y hace el ajuste mucho más estable.
+
+\paragraph{4. Anclaje de profundidad.} Observamos que la nube estéreo quedaba
+siempre unos 28\,mm \emph{detrás} del modelo de siluetas. El motivo es que un objeto
+algo más pequeño y más cercano a la cámara produce casi la misma silueta, así que las
+siluetas solas no fijan la distancia. Como el estéreo sí la mide bien, buscamos un
+desplazamiento $d$ que acerque el modelo a la nube estéreo sin empeorar el IoU:
+\begin{equation}
+  d^* = \arg\min_d\ \operatorname{mediana}\bigl|\mathrm{SDF}_{hull}(X_{est})\bigr|
+  \quad \text{sujeto a}\quad \mathrm{IoU}(d) \ge \mathrm{IoU}_0 - 0.01,
+\end{equation}
+donde la SDF es la distancia con signo de cada punto estéreo a la superficie del
+modelo. Luego conservamos solo los puntos estéreo a menos de 5\,mm del modelo, porque
+el resto es ruido o fondo.
+
+% ------------------------------------------------------------------
+\subsection{Reconstrucción de superficie}
+\begin{simple}
+El volumen de vóxeles se convierte en una malla de triángulos, se suaviza y se colorea
+con las fotos originales.
+\end{simple}
+
+\begin{enumerate}
+  \item \textbf{Marching cubes}~\cite{marching}: recorre el volumen y coloca
+        triángulos en la frontera entre los vóxeles llenos y los vacíos.
+  \item \textbf{Suavizado de Taubin}~\cite{taubin}: elimina el aspecto escalonado
+        de los vóxeles sin encoger la malla, como pasaría con un suavizado simple.
+  \item \textbf{Color:} cada vértice toma el color de la foto cuya cámara lo ve más
+        de frente.
+\end{enumerate}
+
+El resultado es una malla \textbf{cerrada} (sin agujeros) con color,
+\texttt{output/oso3\_hull/mesh.ply}, que se muestra en la sección~\ref{sec:resultados}.
+
+% ==================================================================
+\section{Resultados y evaluación del sistema}
+\label{sec:resultados}
+% ==================================================================
+
+% ------------------------------------------------------------------
+\subsection{Imágenes del sistema}
+El montaje aparece en la Figura~\ref{fig:montaje}, un par capturado en la
+Figura~\ref{fig:par} y las siluetas en la Figura~\ref{fig:siluetas}. Durante la
+demostración en vivo se repite el mismo flujo: capturar los 12 pares con
+\texttt{StereoScanner}, ejecutar \texttt{reconstruct.py} y \texttt{visual\_hull.py},
+y abrir el resultado en Open3D.
+
+% ------------------------------------------------------------------
+\subsection{Nube de puntos obtenida}
+\begin{figure}[H]
+\centering
+\figura[0.72\linewidth]{nube_unida.png}
+\caption{Nube estéreo unida de las 12 vistas (\texttt{stereo\_merged.ply},
+$\sim$39\,000 puntos). Cada punto se midió con estéreo; ninguno es inventado.
+Hay huecos en el cuello y en la parte central de la cara.}
+\label{fig:nube}
+\end{figure}
+
+% ------------------------------------------------------------------
+\subsection{Modelo 3D generado}
+\begin{figure}[H]
+\centering
+\figura[0.72\linewidth]{malla_frente.png}
+\caption{Malla final (\texttt{mesh.ply}) vista de frente: superficie cerrada con el
+color tomado de las fotos.}
+\label{fig:malla}
+\end{figure}
+
+% ------------------------------------------------------------------
+\subsection{Diferentes vistas del resultado}
+\begin{figure}[H]
+\centering
+\begin{subfigure}{0.49\linewidth}\centering
+  \figura[\linewidth]{malla_lado.png}
+  \caption{Vista posterior y lateral.}
+\end{subfigure}\hfill
+\begin{subfigure}{0.49\linewidth}\centering
+  \figura[\linewidth]{malla_textura.png}
+  \caption{Vista oblicua, con la textura de la cara.}
+\end{subfigure}
+\caption{Otras vistas del modelo 3D. Se reconocen las orejas, los brazos, las piernas
+y el hocico.}
+\label{fig:vistas}
+\end{figure}
+
+% ------------------------------------------------------------------
+\subsection{Calidad de la reconstrucción}
+\begin{table}[H]
+\centering
+\begin{tabular}{lcc}
+\toprule
+ & \textbf{Primera sesión} & \textbf{Sesión final (\texttt{oso3})} \\
+\midrule
+Coincidencia con las siluetas (IoU) & 0.89 & \textbf{0.960} \\
+Ángulos ajustados & irregulares & 0, 34, 62, 90, 121, 153, 184, \\
+ & & 214, 242, 274, 300, 333\grado{} \\
+Tamaño del modelo & $103\times76\times117$ mm & $100\times67\times113$ mm \\
+Puntos estéreo a $<5$ mm del modelo & -- & 60--83\,\% por vista \\
+Nube estéreo unida & -- & $\sim$39\,000 puntos \\
+Distancia mediana nube--modelo & -- & \textbf{2.3 mm} \\
+\bottomrule
+\end{tabular}
+\caption{Métricas de calidad. La sesión final usa la calibración nueva, el oso con
+textura dibujada y el anclaje de profundidad.}
+\end{table}
+
+En la sesión final, los ángulos ajustados quedaron ordenados y separados unos 30\grado{},
+lo que confirma que el ajuste de poses funciona.
+
+% ------------------------------------------------------------------
+\subsection{Ruido y zonas no reconstruidas}
+\begin{itemize}
+  \item \textbf{Concavidades rellenas:} el hueco entre los brazos y la panza aparece
+        lleno en la malla. Es una limitación teórica del visual hull, porque
+        ninguna silueta ``ve'' ese hueco.
+  \item \textbf{Huecos en la nube:} faltan el cuello y algunas zonas de la cara,
+        donde ninguna vista encontró correspondencias fiables
+        (Figura~\ref{fig:nube}).
+  \item \textbf{Reflejos:} en la parte inferior quedan algunos puntos oscuros por el
+        brillo de la base.
+  \item \textbf{Parte superior:} está poco cubierta, porque todas las fotos se tomaron
+        a la misma altura.
+  \item \textbf{Color:} hay manchas blancas en la malla por los brillos de las
+        fotos (Figuras~\ref{fig:malla} y~\ref{fig:vistas}).
+\end{itemize}
+
+% ------------------------------------------------------------------
+\subsection{Tiempo de procesamiento}
+\begin{table}[H]
+\centering
+\begin{tabular}{lc}
+\toprule
+\textbf{Etapa} & \textbf{Tiempo aproximado} \\
+\midrule
+Visual hull sin modelo de base giratoria ni anclaje (primera sesión) & $\sim$50 s \\
+Pipeline completo con base giratoria y anclaje (\texttt{oso3}) & 3--4 min \\
+\bottomrule
+\end{tabular}
+\caption{Tiempos medidos en una laptop con macOS.}
+\end{table}
+
+% ------------------------------------------------------------------
+\subsection{Precisión y error}
+\paragraph{Validación con un objeto de medida conocida.} Reconstruimos el tablero con
+estéreo y medimos sus cuadros en 3D: obtuvimos \textbf{22.5--22.7\,mm} frente a
+22.4\,mm reales, un error menor al 1.5\,\%. La disparidad de SGBM coincide con la
+exacta con un error menor al 1\,\%.
+
+\paragraph{Efecto del anclaje de profundidad.} Desplazamos el modelo de siluetas
+alejándolo de la cámara y medimos dos cosas:
+
+\begin{table}[H]
+\centering
+\begin{tabular}{ccc}
+\toprule
+\textbf{Desplazamiento} & \textbf{IoU con siluetas} & \textbf{Distancia estéreo--modelo} \\
+\midrule
+0 mm & 0.967 & 9.7 mm \\
++10 mm & 0.969 & 7.8 mm \\
++20 mm & 0.969 & 5.7 mm \\
++30 mm & 0.965 & 3.5 mm \\
++40 mm & 0.938 & 8.7 mm \\
+\bottomrule
+\end{tabular}
+\caption{El IoU apenas cambia en unos 30\,mm, porque las siluetas no distinguen la
+distancia. La nube estéreo sí la distingue.}
+\end{table}
+
+Con el anclaje automático, la distancia estéreo--modelo bajó de \textbf{9.7 a
+4.5\,mm} sin perder IoU (0.962$\to$0.964), y los puntos estéreo a menos de 5\,mm del
+modelo pasaron del 20--35\,\% al \textbf{60--83\,\%}.
+
+% ------------------------------------------------------------------
+\subsection{Dificultades encontradas}
+\label{sec:dificultades}
+
+\begin{table}[H]
+\centering
+\small
+\begin{tabularx}{\linewidth}{>{\raggedright}p{3.6cm}>{\raggedright}p{4.2cm}X}
+\toprule
+\textbf{Dificultad} & \textbf{Qué intentamos} & \textbf{Qué funcionó} \\
+\midrule
+Objeto sin textura: el estéreo solo veía los bordes &
+Cambiar parámetros de SGBM; rellenar huecos por software &
+Dibujar puntos sobre el objeto \\
+Unir las 12 nubes &
+Registro con FPFH + RANSAC + ICP; ICP restringido a la base giratoria &
+Usar las siluetas para calcular las poses (visual hull + IoU) \\
+Malla deforme &
+Reconstrucción de Poisson sobre nubes desalineadas &
+Marching cubes sobre el visual hull \\
+Cámaras movidas entre sesiones &
+-- &
+Revisar el error vertical tras rectificar y recalibrar \\
+Escala incorrecta &
+-- &
+Medir el tablero con regla (22.4 mm, no 25 mm) \\
+Mano o reflejo dentro de la silueta &
+-- &
+Umbral de brillo ($V>140$) y sacar la mano del encuadre \\
+Modelo desplazado 28 mm &
+Descartar fallas del estéreo y de la rejilla &
+Anclaje de profundidad con la nube estéreo \\
+\bottomrule
+\end{tabularx}
+\caption{Principales obstáculos y cómo los resolvimos.}
+\end{table}
+
+\paragraph{Lecciones.} (1) La textura del objeto importa más que cualquier parámetro
+del estéreo. (2) Usar lo que sabemos del montaje (cámaras fijas, giro sobre un eje)
+vuelve robusto lo que un algoritmo genérico no logra. (3) No se puede alinear con
+datos inventados. (4) Hay que validar siempre contra algo de medida conocida.
+
+\paragraph{Trabajo futuro.} Tallar la malla con la nube estéreo para recuperar las
+concavidades, hacer una segunda vuelta de fotos desde arriba y usar una base mate
+para evitar reflejos.
+
+% ==================================================================
+\begin{thebibliography}{99}
+\addcontentsline{toc}{section}{Referencias}
+% ==================================================================
+\bibitem{laurentini}
+A.~Laurentini, ``The visual hull concept for silhouette-based image understanding,''
+\emph{IEEE Trans. Pattern Analysis and Machine Intelligence}, 16(2):150--162, 1994.
+
+\bibitem{hirschmuller}
+H.~Hirschmüller, ``Stereo processing by semiglobal matching and mutual information,''
+\emph{IEEE Trans. Pattern Analysis and Machine Intelligence}, 30(2):328--341, 2008.
+
+\bibitem{zhang}
+Z.~Zhang, ``A flexible new technique for camera calibration,''
+\emph{IEEE Trans. Pattern Analysis and Machine Intelligence}, 22(11):1330--1334, 2000.
+
+\bibitem{hartley}
+R.~Hartley y A.~Zisserman, \emph{Multiple View Geometry in Computer Vision},
+2.ª ed., Cambridge University Press, 2004.
+
+\bibitem{marching}
+W.~E.~Lorensen y H.~E.~Cline, ``Marching cubes: A high resolution 3D surface
+construction algorithm,'' \emph{ACM SIGGRAPH Computer Graphics}, 21(4):163--169, 1987.
+
+\bibitem{taubin}
+G.~Taubin, ``A signal processing approach to fair surface design,''
+\emph{Proc. ACM SIGGRAPH}, pp.~351--358, 1995.
+
+\bibitem{besl}
+P.~J.~Besl y N.~D.~McKay, ``A method for registration of 3-D shapes,''
+\emph{IEEE Trans. Pattern Analysis and Machine Intelligence}, 14(2):239--256, 1992.
+
+\bibitem{opencv}
+OpenCV, \emph{Camera Calibration and 3D Reconstruction}.
+\url{https://docs.opencv.org/4.x/d9/d0c/group__calib3d.html}
+
+\bibitem{open3d}
+Q.-Y.~Zhou, J.~Park y V.~Koltun, ``Open3D: A modern library for 3D data processing,''
+arXiv:1801.09847, 2018. \url{http://www.open3d.org}
+
+\bibitem{skimage}
+S.~van der Walt \emph{et al.}, ``scikit-image: image processing in Python,''
+\emph{PeerJ}, 2:e453, 2014.
+
+\bibitem{imgui}
+O.~Cornut, \emph{Dear ImGui}. \url{https://github.com/ocornut/imgui}
+
+\bibitem{repo}
+Repositorio del proyecto: \url{https://github.com/aler-hp/CS8_Grafica_3d_scan}
+\end{thebibliography}
+
+% ==================================================================
+\appendix
+\section{Anexo: código fuente y demostración}
+% ==================================================================
+El repositorio contiene el código completo y un \texttt{README.md} con la
+descripción, la técnica, el hardware, las librerías, las instrucciones de compilación
+y un ejemplo de uso. Comandos básicos (macOS/Linux):
+
+\begin{tcolorbox}[colback=gray!6,colframe=gray!50,boxrule=0.4pt,arc=2pt]
+\small
+\begin{verbatim}
+# 1. Compilar la aplicación de captura
+cmake -S . -B build \
+  -DCMAKE_TOOLCHAIN_FILE=$VCPKG_ROOT/scripts/buildsystems/vcpkg.cmake
+cmake --build build --config Release
+
+# 2. Entorno de Python
+python3 -m venv .venv && .venv/bin/pip install -r tools/requirements.txt
+
+# 3. Calibrar, reconstruir y fusionar
+.venv/bin/python tools/stereo_calibrate.py <sesion_tablero> -o output/stereo.yml
+.venv/bin/python tools/reconstruct.py ... -o output/oso3/clouds
+.venv/bin/python tools/visual_hull.py ... --turntable --stereo-anchor \
+  -o output/oso3_hull
+\end{verbatim}
+\end{tcolorbox}
+
+\noindent\textbf{Guion de la demostración en vivo:} (1) mostrar el montaje y la vista
+previa de las dos cámaras; (2) capturar los 12 pares girando la base; (3) ejecutar la
+reconstrucción; (4) mostrar en Open3D la nube unida y la malla, girándolas para
+enseñar las distintas vistas.
+
+\end{document}

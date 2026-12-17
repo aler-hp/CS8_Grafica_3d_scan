@@ -21,3 +21,4 @@ readme-internal.md
 # Entorno Python y resultados de reconstrucción
 .venv/
 output/
+*.zip
